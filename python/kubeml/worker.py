@@ -74,9 +74,8 @@ def _document(config_map: dict, key: str, *, optional: bool = False) -> dict | N
 class _ControlObserver:
     """One reader; only the training thread applies its latest snapshot."""
 
-    def __init__(self, read: Callable[[], Control], pod_uid: str):
+    def __init__(self, read: Callable[[], Control]):
         self._read = read
-        self._pod_uid = pod_uid
         self._condition = Condition()
         self._requested = self._served = 0
         self._snapshot = None
@@ -97,8 +96,6 @@ class _ControlObserver:
             deadline = time.monotonic() + 1
             try:
                 control = self._read()
-                if control.permit_pod_uid != self._pod_uid:
-                    raise RuntimeError("worker pod does not have permission to train")
             except Exception as error:
                 with self._condition:
                     self._error = error
@@ -153,6 +150,7 @@ class Worker:
         self._ack_request_id: str | None = None
         self._checkpoint: Manifest | None = None
         self._write_ms = 0
+        self._observer: _ControlObserver | None = None
 
     @classmethod
     def from_env(
@@ -191,11 +189,16 @@ class Worker:
             raise ValueError("control ConfigMap belongs to another attempt")
         return control
 
+    def _read_permitted_control(self) -> Control:
+        control = self._read_control()
+        if control.permit_pod_uid != self.pod_uid:
+            raise RuntimeError("worker pod does not have permission to train")
+        return control
+
     def _accept_control(self, control: Control) -> Control:
         request = control.checkpoint_request if control.permit_pod_uid == self.pod_uid else None
         if request != self._request:
-            if request is None or self._request is None or request.id != self._request.id:
-                self._ack_request_id = None
+            self._ack_request_id = None
             self._request = request
             self._request_deadline = datetime.fromisoformat(request.deadline) if request is not None else None
         return control
@@ -207,29 +210,16 @@ class Worker:
             return self._request.id
         return None
 
-    def _live_ack(self) -> str | None:
-        if self._ack_request_id is not None and self._ack_request_id == self.checkpoint_request_id:
-            return self._ack_request_id
-        return None
+    @property
+    def _checkpoint_pending(self) -> bool:
+        return self._ack_request_id is None and self.checkpoint_request_id is not None
 
-    def confirm_checkpoint_ack(self, refresh_control: Callable[[], Control]) -> str | None:
-        """Revalidate the captured acknowledgement after publication, if any.
-
-        ``refresh_control`` must read fresh control for this attempt. A
-        failed refresh clears only the acknowledgement, never the checkpoint.
-        A replacement request needs its own checkpoint.
-        """
-        if self._ack_request_id is None:
-            return None
-        try:
-            control = refresh_control()
-            if control.attempt_id != self.attempt_id:
-                raise ValueError("control ConfigMap belongs to another attempt")
-            self._accept_control(control)
-        except Exception:
+    def _confirm_checkpoint_ack(self) -> str | None:
+        observer = self._observer
+        control = observer.get(refresh=True) if observer is not None else self._read_permitted_control()
+        self._accept_control(control)
+        if self._ack_request_id != self.checkpoint_request_id:
             self._ack_request_id = None
-            raise
-        self._ack_request_id = self._live_ack()
         return self._ack_request_id
 
     def poll(self) -> Control:
@@ -243,14 +233,16 @@ class Worker:
         permit loss stops the observer and is raised to the caller. The
         transport must allow concurrent control and report requests.
         """
-        observer = _ControlObserver(self._read_control, self.pod_uid)
+        observer = _ControlObserver(self._read_permitted_control)
         observer.thread.start()
+        self._observer = observer
         try:
             def consume(*, refresh: bool = False) -> Control:
                 return self._accept_control(observer.get(refresh=refresh))
 
             yield consume
         finally:
+            self._observer = None
             observer.close()
 
     def checkpoint(
@@ -259,16 +251,16 @@ class Worker:
         """Commit a bundle and associate it with the request observed before saving."""
         if version.attempt != self.attempt or (self._checkpoint and version <= self._checkpoint.version):
             raise CheckpointWriteError("checkpoint version must advance within the current attempt")
-        request_id = self.checkpoint_request_id
+        request = self._request if self.checkpoint_request_id is not None else None
         start = time.perf_counter_ns()
         manifest = self.store.publish(version, step, active_ms, write_payload)
         self._write_ms = (time.perf_counter_ns() - start) // 1_000_000
         self._checkpoint = manifest
-        self._ack_request_id = request_id if self._request is not None and self._request.id == request_id else None
+        self._ack_request_id = request.id if request is not None and request == self._request else None
         return manifest
 
     def report(self, progress: Progress) -> None:
-        """Update only this attempt's report, retrying resourceVersion conflicts."""
+        """CAS the report, refreshing control before each PATCH that might acknowledge a save."""
         report = progress._document()
         report["attemptId"] = self.attempt_id
         if checkpoint := self._checkpoint:
@@ -277,6 +269,7 @@ class Worker:
                 "step": checkpoint.step, "activeMillis": checkpoint.active_ms, "writeMillis": self._write_ms,
             }
 
+        control_error = None
         for retry in range(5):
             config_map = self._transport("GET", self._report_path)
             current = _document(config_map, "report.json", optional=True)
@@ -290,7 +283,14 @@ class Worker:
             resource_version = _field(config_map.get("metadata") or {}, "resourceVersion", str)
             if not resource_version:
                 raise ValueError("report ConfigMap is missing metadata.resourceVersion")
-            ack = self._live_ack()
+            ack = None
+            if self._ack_request_id is not None:
+                try:
+                    ack = self._confirm_checkpoint_ack()
+                except Exception as error:
+                    # Still report the durable checkpoint, even if training must stop.
+                    self._ack_request_id = None
+                    control_error = error
             if ack is None:
                 report.pop("ackRequestId", None)
             else:
@@ -307,4 +307,6 @@ class Worker:
                 error.close()
             else:
                 self._seq = seq
+                if control_error is not None:
+                    raise control_error
                 return

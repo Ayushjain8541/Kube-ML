@@ -1,6 +1,7 @@
 import random
 from datetime import UTC, datetime, timedelta
 from threading import Event, Thread
+from urllib.error import HTTPError
 
 import pytest
 
@@ -187,6 +188,61 @@ def test_torch_revalidates_ack_after_durable_publish(attempt, monkeypatch, chang
         assert all("ackRequestId" not in report for report in reports)
     path = worker.store.restore_latest(required=True, allow_older=False)
     assert path.name == ("1-1" if change in ("revoke", "timeout") else "1-2")
+
+
+@pytest.mark.parametrize("change", ["replace", "revoke", "expire", "timeout"])
+def test_torch_revalidates_ack_for_each_report_patch(attempt, monkeypatch, change):
+    deadline = datetime(2030, 1, 1, tzinfo=UTC)
+    now = deadline - timedelta(seconds=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(worker_module, "datetime", Clock)
+    changed = Event()
+    patches = []
+
+    def on_control(control):
+        if changed.is_set():
+            if change == "replace":
+                control["checkpointRequest"].update(id="next", deadline="2030-01-02T00:00:00Z")
+            elif change == "revoke":
+                control["permitPodUid"] = ""
+            elif change == "timeout":
+                raise TimeoutError("control refresh timed out")
+
+    def on_report(method, report):
+        nonlocal now
+        if method == "GET":
+            if change == "replace":
+                changed.set()
+            return
+        patches.append(report)
+        if len(patches) == 1 and change != "replace":
+            if change == "expire":
+                now = deadline
+            changed.set()
+            raise HTTPError("report", 409, "conflict", {}, None)
+
+    worker, reports = attempt("ack-at-patch", request="original", on_control=on_control, on_report=on_report)
+    trainer, loss, _ = make_trainer()
+    if change in ("revoke", "timeout"):
+        expected_error = RuntimeError if change == "revoke" else TimeoutError
+        with pytest.raises(expected_error, match="permission|timed out"):
+            trainer.train(loss, max_steps=1, worker=worker, checkpoint_every=100)
+    else:
+        trainer.train(loss, max_steps=3 if change == "replace" else 1, worker=worker, checkpoint_every=100)
+
+    assert reports[0]["checkpoint"]["step"] == reports[0]["checkpoint"]["sequence"] == 1
+    assert "ackRequestId" not in reports[0]
+    if change == "replace":
+        assert (reports[1]["checkpoint"]["sequence"], reports[1]["checkpoint"]["step"],
+                reports[1].get("ackRequestId")) == (2, 2, "next")
+    else:
+        assert [patch.get("ackRequestId") for patch in patches] == ["original", None]
+        assert worker.store.restore_latest(required=True, allow_older=False).name == "1-1"
 
 
 def test_torch_entrypoint_smoke(run_example):

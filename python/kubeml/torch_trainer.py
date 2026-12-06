@@ -65,8 +65,6 @@ class _Attempt:
         self._next_report_ns = 0
         self._sequence = 0
         self._last_step = None
-        self._acked = None
-        self._request = None
 
     @contextmanager
     def watch_control(self):
@@ -75,11 +73,7 @@ class _Attempt:
             yield self.check_control()
 
     def check_control(self, *, refresh: bool = False) -> Control:
-        self.control = self._consume_control(refresh=refresh)
-        self._request = self.worker.checkpoint_request_id
-        if self._request != self._acked:
-            self._acked = None
-        return self.control
+        return self._consume_control(refresh=refresh)
 
     def before_update(self) -> None:
         if self._first_update:
@@ -100,26 +94,19 @@ class _Attempt:
 
     def should_save(self, step: int, *, final: bool = False) -> bool:
         self.check_control()
-        return ((self._request is not None and self._request != self._acked)
+        return (self.worker._checkpoint_pending
                 or (self._last_step != step and
                     (final or step % self.checkpoint_every == 0 or self.worker.termination_requested)))
 
     def save(self, step: int, write_payload: Callable[[Path], None]) -> None:
-        if self._last_step == step and self._request == self._acked:
+        if self._last_step == step and not self.worker._checkpoint_pending:
             return
         version = Version(self.worker.attempt, self._sequence + 1)
         self.worker.checkpoint(version, step, self._active_ns // 1_000_000, write_payload)
         self._sequence = version.sequence
         self._last_step = step
-        try:
-            self._acked = self.worker.confirm_checkpoint_ack(lambda: self.check_control(refresh=True))
-        except Exception:
-            # Publication succeeded. Expose the new version without an ack
-            # even if the control observer failed and training must stop.
-            self.report(step, force=True)
-            raise
         self.report(step, force=True)
-        self.worker.store.prune(self.control.retain_versions)
+        self.worker.store.prune(self.check_control().retain_versions)
 
     def report(self, step: int, *, force: bool = False) -> None:
         if force or time.monotonic_ns() >= self._next_report_ns:
