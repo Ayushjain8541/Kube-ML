@@ -8,13 +8,14 @@ import json
 import random
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from .checkpoint import InvalidCheckpoint, Version
-from .protocol import Progress
+from .protocol import Control, Progress
 from .worker import Worker
 
 
@@ -44,8 +45,13 @@ def _check_bundle_step(path: Path, step: int) -> None:
         raise InvalidCheckpoint("trainer progress does not match checkpoint manifest")
 
 
+def _implementation(obj) -> str:
+    cls = type(obj)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
 class _Attempt:
-    """Run checkpoint/control I/O between steps, never on the signal handler."""
+    """Consume control and publish checkpoint/report state on the trainer thread."""
 
     def __init__(self, worker: Worker, checkpoint_every: int):
         if checkpoint_every < 1:
@@ -55,26 +61,35 @@ class _Attempt:
         self.restore_ms = 0
         self._active_ns = 0
         self._start_ns = None
-        self._next_poll_ns = 0
+        self._first_update = True
         self._next_report_ns = 0
         self._sequence = 0
         self._last_step = None
         self._acked = None
         self._request = None
 
-    def begin(self):
-        self.control = self.worker.poll()
-        if self.control.permit_pod_uid != self.worker.pod_uid:
-            raise RuntimeError("worker pod does not have permission to train")
-        self._observe_request()
-        return self.control
+    @contextmanager
+    def watch_control(self):
+        with self.worker.observe_control() as consume:
+            self._consume_control = consume
+            yield self.check_control()
 
-    def _observe_request(self) -> None:
-        self._next_poll_ns = time.monotonic_ns() + 1_000_000_000
+    def check_control(self, *, refresh: bool = False) -> Control:
+        self.control = self._consume_control(refresh=refresh)
         request = self.control.checkpoint_request
         self._request = request.id if request is not None else None
         if self._request != self._acked:
             self._acked = None
+        return self.control
+
+    def before_update(self) -> None:
+        if self._first_update:
+            self.end_work()
+            self.check_control(refresh=True)
+            self.start_work()
+            self._first_update = False
+        else:
+            self.check_control()
 
     def start_work(self) -> None:
         self._start_ns = time.monotonic_ns()
@@ -85,11 +100,7 @@ class _Attempt:
             self._start_ns = None
 
     def should_save(self, step: int, *, final: bool = False) -> bool:
-        if time.monotonic_ns() >= self._next_poll_ns:
-            self.control = self.worker.poll()
-            if self.control.permit_pod_uid != self.worker.pod_uid:
-                raise RuntimeError("worker pod no longer has permission to train")
-            self._observe_request()
+        self.check_control()
         return ((self._request is not None and self._request != self._acked)
                 or (self._last_step != step and
                     (final or step % self.checkpoint_every == 0 or self.worker.termination_requested)))
@@ -147,10 +158,15 @@ class TorchCheckpointAdapter:
         self.loss_sum = 0.0
 
     def step(self, loss: Callable[[int], torch.Tensor]) -> None:
+        self._step(loss)
+
+    def _step(self, loss: Callable[[int], torch.Tensor], before_update: Callable[[], None] | None = None) -> None:
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         value = loss(next(self.sampler))
         value.backward()
+        if before_update is not None:
+            before_update()
         self.optimizer.step()
         self.scheduler.step()
         self.global_step += 1
@@ -158,7 +174,8 @@ class TorchCheckpointAdapter:
 
     def save(self, path: Path) -> None:
         torch.save({
-            "format": 1, "model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
+            "format": 2, "model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
+            "optimizer_type": _implementation(self.optimizer), "scheduler_type": _implementation(self.scheduler),
             "scheduler": self.scheduler.state_dict(), "rng": _rng_state(), "step": self.global_step,
             "sampler": (self.sampler.size, self.sampler.seed, self.sampler.cursor), "loss_sum": self.loss_sum,
         }, path / "training.pt")
@@ -169,9 +186,12 @@ class TorchCheckpointAdapter:
             state = torch.load(path / "training.pt", map_location="cpu", weights_only=False)
             size, seed, cursor = state["sampler"]
             step = state["step"]
-            if (state["format"] != 1 or (size, seed) != (self.sampler.size, self.sampler.seed)
+            if (state["format"] != 2 or (size, seed) != (self.sampler.size, self.sampler.seed)
                     or type(step) is not int or step < 0 or cursor != step):
                 raise InvalidCheckpoint("incompatible PyTorch state or sampler progress")
+            for component in ("optimizer", "scheduler"):
+                if state[f"{component}_type"] != _implementation(getattr(self, component)):
+                    raise InvalidCheckpoint(f"checkpoint uses a different PyTorch {component} implementation")
             _check_bundle_step(path, step)
             self.model.load_state_dict(state["model"])
             self.optimizer.load_state_dict(state["optimizer"])
@@ -187,7 +207,11 @@ class TorchCheckpointAdapter:
     def train(self, loss: Callable[[int], torch.Tensor], *, max_steps: int, worker: Worker,
               checkpoint_every: int) -> int:
         attempt = _Attempt(worker, checkpoint_every)
-        control = attempt.begin()
+        with attempt.watch_control() as control:
+            return self._train(loss, max_steps, attempt, control)
+
+    def _train(self, loss, max_steps: int, attempt: _Attempt, control: Control) -> int:
+        worker = attempt.worker
         start = time.monotonic_ns()
         path = worker.store.restore_latest(required=control.must_restore, allow_older=control.allow_older_fallback)
         if path is not None:
@@ -195,11 +219,12 @@ class TorchCheckpointAdapter:
             if self.global_step > max_steps:
                 raise InvalidCheckpoint("PyTorch checkpoint exceeds the requested step budget")
             attempt.restore_ms = (time.monotonic_ns() - start) // 1_000_000
+            attempt.check_control()
         if self.global_step == max_steps:
             attempt.report(self.global_step)
         while self.global_step < max_steps and not worker.termination_requested:
             attempt.start_work()
-            self.step(loss)
+            self._step(loss, attempt.before_update)
             attempt.end_work()
             if attempt.should_save(self.global_step, final=self.global_step == max_steps):
                 attempt.save(self.global_step, self.save)

@@ -7,8 +7,10 @@ import re
 import signal
 import ssl
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Condition, Thread
 from typing import Protocol
 from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -68,11 +70,68 @@ def _document(config_map: dict, key: str, *, optional: bool = False) -> dict | N
     return value
 
 
+class _ControlObserver:
+    """One reader; only the training thread applies its latest snapshot."""
+
+    def __init__(self, read: Callable[[], Control], pod_uid: str):
+        self._read = read
+        self._pod_uid = pod_uid
+        self._condition = Condition()
+        self._requested = self._served = 0
+        self._snapshot = None
+        self._error = None
+        self._stopped = False
+        self.thread = Thread(target=self._run, name="kubeml-control")
+
+    def _run(self) -> None:
+        deadline = time.monotonic() + 1
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._stopped or self._requested != self._served,
+                                         timeout=max(0, deadline - time.monotonic()))
+                if self._stopped:
+                    return
+                # A refresh requested during this read must get a later GET.
+                generation = self._requested
+            deadline = time.monotonic() + 1
+            try:
+                control = self._read()
+                if control.permit_pod_uid != self._pod_uid:
+                    raise RuntimeError("worker pod does not have permission to train")
+            except Exception as error:
+                with self._condition:
+                    self._error = error
+                    self._condition.notify_all()
+                return
+            with self._condition:
+                self._snapshot = control
+                self._served = generation
+                self._condition.notify_all()
+
+    def get(self, *, refresh: bool) -> Control:
+        with self._condition:
+            if refresh or self._snapshot is None:
+                self._requested += 1
+                generation = self._requested
+                self._condition.notify_all()
+                self._condition.wait_for(lambda: self._error is not None or self._served >= generation)
+            if self._error is not None:
+                raise self._error
+            return self._snapshot
+
+    def close(self) -> None:
+        with self._condition:
+            self._stopped = True
+            self._condition.notify_all()
+        self.thread.join()
+
+
 class Worker:
     """Single trainer's control and report session for one pod attempt.
 
-    Call ``poll`` once per second and perform checkpoint I/O on the trainer
-    thread at a safe boundary. The signal handler only marks termination.
+    Poll once per second, or use ``observe_control`` for long operations.
+    Apply snapshots and perform checkpoint I/O on the trainer thread at a
+    safe boundary. The signal handler only marks termination.
     """
 
     def __init__(
@@ -123,17 +182,41 @@ class Worker:
     def _on_sigterm(self, _signum, _frame) -> None:
         self.termination_requested = True
 
-    def poll(self) -> Control:
+    def _read_control(self) -> Control:
         config_map = self._transport("GET", self._control_path)
         control = Control._parse(_document(config_map, "control.json"))
         if control.attempt_id != self.attempt_id:
             raise ValueError("control ConfigMap belongs to another attempt")
+        return control
+
+    def _accept_control(self, control: Control) -> Control:
         request = control.checkpoint_request
         request_id = request.id if request is not None and control.permit_pod_uid == self.pod_uid else None
         if self._request_id != request_id:
             self._request_id = request_id
             self._ack_request_id = None
         return control
+
+    def poll(self) -> Control:
+        return self._accept_control(self._read_control())
+
+    @contextmanager
+    def observe_control(self) -> Iterator[Callable[..., Control]]:
+        """Poll in the background; the yielded callable is for the trainer only.
+
+        ``refresh=True`` waits for a new GET. Any read failure or observed
+        permit loss stops the observer and is raised to the caller. The
+        transport must allow concurrent control and report requests.
+        """
+        observer = _ControlObserver(self._read_control, self.pod_uid)
+        observer.thread.start()
+        try:
+            def consume(*, refresh: bool = False) -> Control:
+                return self._accept_control(observer.get(refresh=refresh))
+
+            yield consume
+        finally:
+            observer.close()
 
     def checkpoint(
         self, version: Version, step: int, active_ms: int, write_payload: Callable[[Path], None],

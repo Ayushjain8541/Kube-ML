@@ -1,11 +1,12 @@
 import random
+from threading import Event
 
 import pytest
 
 np = pytest.importorskip("numpy")
 torch = pytest.importorskip("torch")
 
-from kubeml.checkpoint import Version
+from kubeml.checkpoint import InvalidCheckpoint, Version
 from kubeml.torch_trainer import SeekableSampler, TorchCheckpointAdapter
 
 
@@ -64,6 +65,63 @@ def test_torch_request_acknowledged_once(attempt, interval, expected_steps):
     assert reports[0]["ackRequestId"] == "freeze"
     assert [r["checkpoint"]["step"] for r in reports] == expected_steps
     assert [r["checkpoint"]["sequence"] for r in reports] == list(range(1, len(expected_steps) + 1))
+
+
+@pytest.mark.parametrize("phase", ["restore", "first-step", "before-update"])
+def test_torch_revoked_permit_prevents_first_resumed_update(attempt, monkeypatch, phase):
+    first, loss, _ = make_trainer()
+    writer, _ = attempt("revoked")
+    first.step(loss)
+    writer.checkpoint(Version(1, 1), 1, 0, first.save)
+
+    in_phase, revoked = Event(), Event()
+
+    def on_control(control):
+        if in_phase.is_set():
+            control["permitPodUid"] = "another-pod"
+            revoked.set()
+
+    worker, reports = attempt("revoked", 2, on_control=on_control)
+    fresh, loss, _ = make_trainer()
+    restore = fresh.restore
+
+    def revoke_during_restore(path):
+        in_phase.set()
+        assert revoked.wait(3), "no control read while checkpoint restore was blocked"
+        return restore(path)
+
+    def revoke_during_step(index):
+        in_phase.set()
+        if phase == "first-step":
+            assert revoked.wait(3), "no control read while the first optimizer step was blocked"
+        return loss(index)
+
+    if phase == "restore":
+        monkeypatch.setattr(fresh, "restore", revoke_during_restore)
+    with pytest.raises(RuntimeError, match="permission"):
+        fresh.train(loss if phase == "restore" else revoke_during_step, max_steps=3, worker=worker,
+                    checkpoint_every=1)
+    assert revoked.is_set() and fresh.global_step == 1 and reports == []
+    torch.testing.assert_close(fresh.model.state_dict(), first.model.state_dict())
+
+
+@pytest.mark.parametrize("change", ["optimizer", "scheduler"])
+def test_torch_rejects_incompatible_optimizer_or_scheduler(tmp_path, change):
+    first, loss, _ = make_trainer()
+    first.step(loss)
+    first.save(tmp_path)
+    fresh, _, _ = make_trainer()
+    if change == "optimizer":
+        fresh.optimizer = torch.optim.SGD(fresh.model.parameters(), lr=0.01)
+        fresh.scheduler = torch.optim.lr_scheduler.StepLR(fresh.optimizer, step_size=2, gamma=0.8)
+    else:
+        fresh.scheduler = torch.optim.lr_scheduler.ExponentialLR(fresh.optimizer, gamma=0.8)
+    original = {name: tensor.clone() for name, tensor in fresh.model.state_dict().items()}
+
+    with pytest.raises(InvalidCheckpoint, match=change):
+        fresh.restore(tmp_path)
+    assert fresh.global_step == 0 and fresh.optimizer.state == {}
+    torch.testing.assert_close(fresh.model.state_dict(), original)
 
 
 def test_torch_entrypoint_smoke(run_example):

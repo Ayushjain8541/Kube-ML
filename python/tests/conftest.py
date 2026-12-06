@@ -14,7 +14,7 @@ def attempt(tmp_path, monkeypatch):
     """Use the real SDK and filesystem; replace only the ConfigMap transport."""
     monkeypatch.setattr(signal, "signal", lambda *_: None)
 
-    def create(run, number=1, *, request=None):
+    def create(run, number=1, *, request=None, on_control=None):
         root = tmp_path.resolve() / run
         root.mkdir(exist_ok=True)
         control = {
@@ -27,6 +27,8 @@ def attempt(tmp_path, monkeypatch):
 
         def transport(method, path, body=None):
             if (method, path) == ("GET", f"/configmaps/km-local-{number}-ctl"):
+                if on_control is not None:
+                    on_control(control)
                 return {"data": {"control.json": json.dumps(control)}}
             assert path == f"/configmaps/km-local-{number}-report"
             if method == "GET":

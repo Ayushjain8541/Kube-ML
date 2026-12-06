@@ -2,20 +2,43 @@
 
 import hashlib
 import json
+import pickle
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
 from peft import PeftModel, PeftType
+from safetensors import SafetensorError
 from torch.utils.data import DataLoader, Sampler
 from transformers import Trainer, TrainerState
 from transformers.trainer import OPTIMIZER_NAME, SCALER_NAME, SCHEDULER_NAME, TRAINER_STATE_NAME
-from transformers.trainer_callback import ExportableState
+from transformers.trainer_callback import ExportableState, TrainerCallback
 from transformers.trainer_utils import TrainOutput
 
 from .checkpoint import InvalidCheckpoint
 from .torch_trainer import _Attempt, _check_bundle_step, _order, _restore_rng, _rng_state
 from .worker import Worker
+
+
+@contextmanager
+def _restore_payload(checkpoint, component: str):
+    if checkpoint is None:
+        yield
+        return
+    try:
+        yield
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError, EOFError,
+            pickle.UnpicklingError, SafetensorError) as error:
+        raise InvalidCheckpoint(f"cannot restore LoRA {component} from {Path(checkpoint).name}") from error
+
+
+class _CheckPermit(TrainerCallback):
+    def __init__(self, attempt: _Attempt):
+        self.attempt = attempt
+
+    def on_pre_optimizer_step(self, args, state, control, **kwargs):
+        self.attempt.before_update()
 
 
 class _EpochSampler(Sampler):
@@ -81,6 +104,7 @@ class CheckpointingTrainer(Trainer):
         self._restore_start_ns = 0
         self._resume_loss = None
         self._pending_loss = None
+        self.add_callback(_CheckPermit(self._attempt))
 
     def get_train_dataloader(self):
         # Trainer still owns epoch math and skip_first_batches. Recreate the
@@ -91,10 +115,24 @@ class CheckpointingTrainer(Trainer):
                             sampler=_EpochSampler(self._size, self._seed), drop_last=self.args.dataloader_drop_last,
                             generator=torch.Generator().manual_seed(self._seed), pin_memory=self.args.dataloader_pin_memory)
 
+    def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
+        with _restore_payload(resume_from_checkpoint, "adapter"):
+            super()._load_from_checkpoint(resume_from_checkpoint, model)
+
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        with _restore_payload(checkpoint, "optimizer or scheduler"):
+            super()._load_optimizer_and_scheduler(checkpoint)
+
+    def _load_scaler(self, checkpoint):
+        with _restore_payload(checkpoint, "gradient scaler"):
+            super()._load_scaler(checkpoint)
+
     def _load_rng_state(self, checkpoint):
         if self._resume_path is None:
             return
-        _restore_rng(torch.load(Path(checkpoint) / "rng_state.pth", map_location="cpu", weights_only=False))
+        self._attempt.check_control()
+        with _restore_payload(checkpoint, "RNG state"):
+            _restore_rng(torch.load(Path(checkpoint) / "rng_state.pth", map_location="cpu", weights_only=False))
         self._resume_path = None
         self._attempt.restore_ms = (time.monotonic_ns() - self._restore_start_ns) // 1_000_000
 
@@ -162,7 +200,10 @@ class CheckpointingTrainer(Trainer):
 
     def train_from_store(self, *, required: bool, allow_older: bool) -> TrainOutput:
         """Resume from the PVC; the controller can require restore or forbid fallback."""
-        control = self._attempt.begin()
+        with self._attempt.watch_control() as control:
+            return self._train_from_store(control, required=required, allow_older=allow_older)
+
+    def _train_from_store(self, control, *, required: bool, allow_older: bool) -> TrainOutput:
         self._restore_start_ns = time.monotonic_ns()
         path = self._attempt.worker.store.restore_latest(required=required or control.must_restore,
                                                          allow_older=allow_older and control.allow_older_fallback)
@@ -188,23 +229,24 @@ class CheckpointingTrainer(Trainer):
                 raise InvalidCheckpoint("invalid LoRA global step or step budget")
             _check_bundle_step(path, state.global_step)
             self._resume_path = path
-            self._resume_loss = progress["loss"]
+            loss = progress["loss"]
+            if (type(loss["last_logged"]) is not int or not 0 <= loss["last_logged"] <= state.global_step
+                    or any(type(loss[key]) not in (int, float) for key in ("total", "pending"))):
+                raise InvalidCheckpoint("invalid LoRA loss progress")
+            self._resume_loss = loss
         except (OSError, KeyError, ValueError, TypeError) as error:
             raise InvalidCheckpoint(f"cannot read LoRA checkpoint metadata from {path.name}") from error
         if state.global_step < self.args.max_steps:
             return self.train(resume_from_checkpoint=str(path))
 
-        try:
-            # A previous attempt may have committed its final step and died
-            # before exiting. Trainer's normal loop would take one extra step.
-            self._load_from_checkpoint(str(path))
-            self.create_optimizer_and_scheduler(num_training_steps=self.args.max_steps)
-            self._load_optimizer_and_scheduler(str(path))
-            self._load_scaler(str(path))
-            self._load_rng_state(path)
-            loss = (self._resume_loss["total"] + self._resume_loss["pending"]) / state.global_step
-        except (OSError, RuntimeError, KeyError, ValueError, TypeError, EOFError) as error:
-            raise InvalidCheckpoint(f"cannot restore LoRA state from {path.name}") from error
+        # A previous attempt may have committed its final step and died
+        # before exiting. Trainer's normal loop would take one extra step.
+        self._load_from_checkpoint(str(path))
+        self.create_optimizer_and_scheduler(num_training_steps=self.args.max_steps)
+        self._load_optimizer_and_scheduler(str(path))
+        self._load_scaler(str(path))
+        self._load_rng_state(path)
+        loss = (loss["total"] + loss["pending"]) / state.global_step
         self.state = state
         self._resume_loss = None
         self._attempt.report(state.global_step)

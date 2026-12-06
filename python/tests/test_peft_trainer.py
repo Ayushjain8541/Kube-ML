@@ -1,10 +1,14 @@
+import random
+import shutil
+
 import pytest
 
+np = pytest.importorskip("numpy")
 peft = pytest.importorskip("peft")
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from kubeml.checkpoint import InvalidCheckpoint
+from kubeml.checkpoint import InvalidCheckpoint, Version
 from kubeml.peft_trainer import CheckpointingTrainer
 
 
@@ -27,7 +31,13 @@ class TrackingTrainer(CheckpointingTrainer):
         return super().training_step(model, inputs, num_items_in_batch)
 
 
-def make_trainer(tmp_path, worker, *, size=5, positions=16, stop=False):
+def rng_collator(samples):
+    batch = transformers.default_data_collator(samples)
+    batch["input_ids"][:, -1] = random.randrange(1, 8) + np.random.randint(1, 8) + torch.randint(1, 8, ()).item()
+    return batch
+
+
+def make_trainer(tmp_path, worker, *, size=5, positions=16, stop=False, collator=rng_collator):
     transformers.set_seed(19)
     config = transformers.BertConfig(vocab_size=32, hidden_size=12, num_hidden_layers=1,
                                      num_attention_heads=2, intermediate_size=16,
@@ -41,7 +51,7 @@ def make_trainer(tmp_path, worker, *, size=5, positions=16, stop=False):
         max_steps=8, learning_rate=0.005, save_strategy="no", logging_steps=5,
         remove_unused_columns=False, disable_tqdm=True, report_to=[],
     )
-    return TrackingTrainer(model=model, args=args, train_dataset=dataset, worker=worker,
+    return TrackingTrainer(model=model, args=args, train_dataset=dataset, data_collator=collator, worker=worker,
                            base_model_id="synthetic-bert:seed19", callbacks=[TerminateAfterThree(worker)] if stop else [])
 
 
@@ -74,6 +84,46 @@ def test_peft_rejects_checkpoint_for_another_base_config(tmp_path, attempt):
     with pytest.raises(InvalidCheckpoint, match="base model"):
         fresh.train_from_store(required=True, allow_older=False)
     assert fresh.seen == []
+
+
+def test_peft_rechecks_permit_immediately_before_first_update(tmp_path, attempt):
+    revoke = False
+
+    def on_control(control):
+        if revoke:
+            control["permitPodUid"] = ""
+
+    def collate(samples):
+        nonlocal revoke
+        revoke = True
+        return rng_collator(samples)
+
+    worker, reports = attempt("revoked", on_control=on_control)
+    trainer = make_trainer(tmp_path / "denied", worker, collator=collate)
+    with pytest.raises(RuntimeError, match="permission"):
+        trainer.train_from_store(required=False, allow_older=False)
+    assert trainer.state.global_step == 0 and trainer.optimizer.state == {} and reports == []
+
+
+@pytest.mark.parametrize("filename", ["adapter_model.safetensors", "optimizer.pt"])
+def test_peft_reports_invalid_payload_on_partial_resume(tmp_path, attempt, filename):
+    worker, _ = attempt("broken")
+    first = make_trainer(tmp_path / "first", worker, stop=True)
+    assert first.train_from_store(required=False, allow_older=False).global_step == 3
+    valid = worker.store.restore_latest(required=True, allow_older=False)
+
+    def malformed(path):
+        shutil.copytree(valid, path, dirs_exist_ok=True, ignore=shutil.ignore_patterns("manifest.json"))
+        if filename == "optimizer.pt":
+            torch.save({"invalid": True}, path / filename)
+        else:
+            (path / filename).write_bytes(b"invalid adapter")
+
+    worker.store.publish(Version(1, 2), 3, 0, malformed)
+    fresh = make_trainer(tmp_path / "fresh", attempt("broken", 2)[0])
+    with pytest.raises(InvalidCheckpoint) as failure:
+        fresh.train_from_store(required=True, allow_older=False)
+    assert failure.value.exit_code == 42 and fresh.seen == []
 
 
 def test_lora_entrypoint_smoke(run_example):
