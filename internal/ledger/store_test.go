@@ -317,6 +317,35 @@ func TestLedgerReleasesOnlyAfterVerifiedStopAndRetirement(t *testing.T) {
 	ok(t, err)
 }
 
+func TestLedgerDrainIntentCannotBeClearedOrPermitIssuedAfterward(t *testing.T) {
+	ctx, store, _ := fixture(t)
+	h := hold("draining", "a", "queue-uid", 500)
+	initial, err := store.Reserve(ctx, epoch(t, ctx, store, "leader"), h, capCPU(2000), capCPU(2000))
+	ok(t, err)
+	h.NativeJob = ledger.ObjectIdentity{Name: "native", UID: "native-uid"}
+	h.Pod = ledger.ObjectIdentity{Name: "pod", UID: "pod-uid"}
+	h.Node = ledger.ObjectIdentity{Name: "node", UID: "node-uid"}
+	h.BoundAt = h.ReservedAt.Add(time.Second)
+	h.DrainStartedAt = h.BoundAt.Add(time.Second)
+	initial.State.Holds[h.Key] = h
+	draining, err := store.Update(ctx, initial, initial.State)
+	ok(t, err)
+	for _, change := range []func(*ledger.Hold){
+		func(h *ledger.Hold) { h.DrainStartedAt = time.Time{} },
+		func(h *ledger.Hold) { h.DrainStartedAt = h.DrainStartedAt.Add(time.Second) },
+		func(h *ledger.Hold) { h.PermittedAt = h.BoundAt }, // Backdating cannot circumvent intent.
+		func(h *ledger.Hold) { h.DrainStartedAt = time.Time{}; h.PermittedAt = h.BoundAt },
+	} {
+		proposed := h
+		change(&proposed)
+		draining.State.Holds[h.Key] = proposed
+		isError(t, updateErr(ctx, store, draining, draining.State), ledger.ErrInvalidState)
+	}
+	persisted, err := store.Load(ctx)
+	ok(t, err)
+	onlyHold(t, persisted, h)
+}
+
 func TestReservationOverflowAndIdentity(t *testing.T) {
 	ctx, store, _ := fixture(t)
 	start := epoch(t, ctx, store, "leader")

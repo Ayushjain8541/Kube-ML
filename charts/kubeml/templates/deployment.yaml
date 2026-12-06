@@ -19,6 +19,19 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name | quote }}
     spec:
       serviceAccountName: kubeml-controller
+      automountServiceAccountToken: false
+      volumes:
+        - name: kube-api
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -32,6 +45,10 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          volumeMounts:
+            - name: kube-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
           env:
             - name: POD_NAMESPACE
               valueFrom:
@@ -39,6 +56,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: KUBEML_POOL
               value: {{ .Values.pool | toJson | quote }}
+            - name: KUBEML_GATE_IMAGE
+              value: {{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) | quote }}
           ports:
             - name: metrics
               containerPort: 8080
