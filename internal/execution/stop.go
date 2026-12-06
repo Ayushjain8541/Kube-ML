@@ -152,8 +152,8 @@ func (a *Attempts) Stop(ctx context.Context, key ledger.AttemptKey) (StopResult,
 	if err != nil || len(pods) != 0 {
 		return result, err
 	}
-	// Foreground retirement keeps the Job (and its attempt-owned assets)
-	// visible until Kubernetes has completed deletion of its dependents.
+	// Foreground retirement keeps the Job visible until Kubernetes has
+	// removed its blocking dependents. The worker-writable report is nonblocking.
 	if job != nil {
 		if job.DeletionTimestamp.IsZero() {
 			if _, err := a.authorizeDrain(ctx, h); err != nil {
@@ -365,6 +365,16 @@ func (a *Attempts) stopProof(ctx context.Context, h ledger.Hold, pods []*corev1.
 			if init := termination(pod.Status.InitContainerStatuses, gateName); pod.Status.Phase == corev1.PodFailed && init != nil && init.ExitCode != 0 {
 				return ledger.StopPodTerminal, nil
 			}
+			if hasStartupTeardown(pod) {
+				var node corev1.Node
+				found, err := a.get(ctx, client.ObjectKey{Name: h.Node.Name}, &node)
+				if err != nil {
+					return "", err
+				}
+				if found && node.UID == h.Node.UID && !nodeUnavailable(&node) {
+					return ledger.StopPodTerminal, nil
+				}
+			}
 		}
 	}
 	var cm corev1.ConfigMap
@@ -386,6 +396,33 @@ func (a *Attempts) stopProof(ctx context.Context, h ledger.Hold, pods []*corev1.
 		return ledger.StopNodeFenced, nil
 	}
 	return "", nil
+}
+
+// Kubernetes v1.34's kubelet SyncTerminatedPod calls status.Manager.TerminatePod
+// only after runtime teardown and volume unmount. For an initialized Pod whose
+// worker never started (for example ImagePullBackOff), TerminatePod writes this
+// exact replacement state instead of a normal terminated runtime result.
+func hasStartupTeardown(pod *corev1.Pod) bool {
+	if pod.DeletionTimestamp.IsZero() || !terminalPhase(pod.Status.Phase) || podNodeLost(pod) || !slices.ContainsFunc(pod.Spec.InitContainers, isPermitGate) {
+		return false
+	}
+	gate := termination(pod.Status.InitContainerStatuses, gateName)
+	if gate == nil || gate.ExitCode != 0 {
+		return false
+	}
+	return slices.ContainsFunc(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool {
+		t := s.State.Terminated
+		return s.Name == workerName && t != nil && t.Reason == "ContainerStatusUnknown" && t.ExitCode == 137 &&
+			t.Message == "The container could not be located when the pod was terminated" &&
+			t.ContainerID == "" && t.StartedAt.IsZero() && t.FinishedAt.IsZero() && t.Signal == 0
+	})
+}
+
+func podNodeLost(pod *corev1.Pod) bool {
+	return pod.Status.Reason == "NodeLost" || pod.Status.Reason == "NodeShutdown" ||
+		slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+			return c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue && c.Reason == "DeletionByPodGC"
+		})
 }
 
 // Requiring a runtime ID and finish time excludes synthetic terminal/unknown
@@ -463,7 +500,7 @@ func observation(h ledger.Hold, job *batchv1.Job, pod *corev1.Pod) Observation {
 	}
 	obs.Node.Name = pod.Spec.NodeName
 	obs.Reason = ReasonStartupPending
-	if pod.Status.Reason == "NodeLost" || pod.Status.Reason == "NodeShutdown" {
+	if podNodeLost(pod) {
 		obs.Reason = ReasonNodeLost
 	}
 	if t := termination(pod.Status.ContainerStatuses, workerName); t != nil {

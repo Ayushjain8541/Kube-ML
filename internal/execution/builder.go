@@ -191,6 +191,10 @@ func attemptAssets(job *api.TrainingJob, native *batchv1.Job, h ledger.Hold) ([]
 	if err != nil {
 		return nil, err
 	}
+	reportMeta := metadata(reportName)
+	// Workers may update the report, including adding a finalizer. Keep
+	// its owner UID for GC without letting it pin foreground Job deletion.
+	reportMeta.OwnerReferences[0].BlockOwnerDeletion = ptr.To(false)
 	return []client.Object{
 		&corev1.ServiceAccount{ObjectMeta: metadata(name), AutomountServiceAccountToken: ptr.To(false)},
 		&rbacv1.Role{ObjectMeta: metadata(name), Rules: []rbacv1.PolicyRule{
@@ -200,6 +204,6 @@ func attemptAssets(job *api.TrainingJob, native *batchv1.Job, h ledger.Hold) ([]
 		&rbacv1.RoleBinding{ObjectMeta: metadata(name), RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name},
 			Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: native.Namespace, Name: name}}},
 		&corev1.ConfigMap{ObjectMeta: metadata(controlName), Data: map[string]string{ControlDataKey: string(control)}},
-		&corev1.ConfigMap{ObjectMeta: metadata(reportName), Data: map[string]string{ReportDataKey: string(report)}},
+		&corev1.ConfigMap{ObjectMeta: reportMeta, Data: map[string]string{ReportDataKey: string(report)}},
 	}, nil
 }

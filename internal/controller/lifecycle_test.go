@@ -73,6 +73,7 @@ func TestOnlyOnePodCanClaimReservation(t *testing.T) {
 	}
 	node := f.node(t)
 	f.bind(t, first, node)
+	f.runningGate(t, first)
 	_, err := f.attempts.Ensure(f.ctx, f.job, f.key)
 	must(t, err)
 	hold := f.hold(t)
@@ -196,6 +197,186 @@ func TestMissingPodOnLostNodeIsNotStopProofForDrainingDuplicate(t *testing.T) {
 	}
 }
 
+func TestBoundPodDoesNotReceivePermitBeforeGateRuns(t *testing.T) {
+	f := newLifecycleFixture(t)
+	must(t, f.lifecycle.Admit(f.ctx, f.job))
+	pod := f.pod(t, f.native(t), "selected")
+	_, err := f.attempts.Ensure(f.ctx, f.job, f.key)
+	must(t, err)
+	node := f.node(t)
+	f.bind(t, pod, node)
+	obs, err := f.attempts.Ensure(f.ctx, f.job, f.key)
+	must(t, err)
+	if obs.BoundAt.IsZero() || !f.hold(t).PermittedAt.IsZero() || f.permit(t) != "" {
+		t.Fatalf("binding must persist startup timing before any init status: %+v", obs)
+	}
+	f.get(t, pod)
+	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "permit", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}}
+	must(t, f.live.Status().Update(f.ctx, pod))
+	obs, err = f.attempts.Ensure(f.ctx, f.job, f.key)
+	must(t, err)
+	h := f.hold(t)
+	if h.Node.UID != node.UID || h.BoundAt.IsZero() || obs.BoundAt.IsZero() ||
+		!h.PermittedAt.IsZero() || f.permit(t) != "" || obs.Reason != execution.ReasonStartupPending {
+		t.Fatalf("binding must start its startup clock without authorizing a gate with no runtime ID: hold=%+v observation=%+v", h, obs)
+	}
+	out, err := f.attempts.Stop(f.ctx, f.key)
+	must(t, err)
+	if out.Proof.Kind != ledger.StopNeverPermitted {
+		t.Fatalf("bound but never-permitted Pod does not need an execution fence: %+v", out)
+	}
+}
+
+func TestWorkerImageFailureDrainsOnlyWithKubeletTeardown(t *testing.T) {
+	for _, replacementNode := range []bool{false, true} {
+		name := "same node"
+		if replacementNode {
+			name = "replacement node"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newLifecycleFixture(t)
+			pod, node := f.permitted(t)
+			f.get(t, pod)
+			gate := &pod.Status.InitContainerStatuses[0]
+			gate.State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Completed", ContainerID: gate.ContainerID, ExitCode: 0, FinishedAt: metav1.Now()}}
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodInitialized, Status: corev1.ConditionTrue}}
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "worker", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}
+			must(t, f.live.Status().Update(f.ctx, pod))
+			out, err := f.attempts.Stop(f.ctx, f.key)
+			must(t, err)
+			if out.Stopped || out.Proof.Kind != "" {
+				t.Fatalf("waiting for an image does not itself prove teardown: %+v", out)
+			}
+			f.get(t, pod)
+			pod.Status.Phase = corev1.PodFailed
+			pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				Reason: "ContainerStatusUnknown", ExitCode: 137, Message: "The container could not be located when the pod was terminated",
+			}}
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "DeletionByPodGC"})
+			must(t, f.live.Status().Update(f.ctx, pod))
+			out, err = f.attempts.Stop(f.ctx, f.key)
+			must(t, err)
+			if out.Stopped || out.Proof.Kind != "" {
+				t.Fatalf("PodGC-disrupted Pod must not use startup teardown exception: %+v", out)
+			}
+			pod.Status.Conditions = pod.Status.Conditions[:1]
+			must(t, f.live.Status().Update(f.ctx, pod))
+			if replacementNode {
+				must(t, f.live.Delete(f.ctx, node))
+				if replacement := f.node(t); replacement.UID == node.UID {
+					t.Fatal("fixture reused Node UID")
+				}
+			}
+			out, err = f.attempts.Stop(f.ctx, f.key)
+			must(t, err)
+			if replacementNode {
+				if out.Stopped || out.Proof.Kind != "" {
+					t.Fatalf("startup teardown on a replacement Node UID released the hold: %+v", out)
+				}
+				return
+			}
+			if out.Stopped || f.hold(t).Stop.Kind != ledger.StopPodTerminal {
+				t.Fatalf("expected durable kubelet teardown proof, not yet retired: %+v", out)
+			}
+			f.get(t, pod)
+			if len(pod.Finalizers) != 0 {
+				t.Fatal("durable startup teardown did not clear the Pod finalizer")
+			}
+			// No kubelet runs in envtest; simulate completion of graceful Pod removal.
+			must(t, f.live.Delete(f.ctx, pod, client.GracePeriodSeconds(0)))
+			_, err = f.attempts.Stop(f.ctx, f.key)
+			must(t, err)
+			f.finishForeground(t)
+			out, err = f.attempts.Stop(f.ctx, f.key)
+			must(t, err)
+			if !out.Stopped {
+				t.Fatalf("startup failure still held after proven teardown and foreground retirement: %+v", out)
+			}
+		})
+	}
+}
+
+func TestReportFinalizerCannotBlockForegroundRetirement(t *testing.T) {
+	f := newLifecycleFixture(t)
+	must(t, f.lifecycle.Admit(f.ctx, f.job))
+	native := f.native(t)
+	report := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: native.Namespace, Name: native.Name + "-report"}}
+	f.get(t, report)
+	owner := metav1.GetControllerOfNoCopy(report)
+	if owner == nil || owner.UID != native.UID || owner.Name != native.Name || owner.Kind != "Job" || owner.APIVersion != "batch/v1" ||
+		owner.BlockOwnerDeletion == nil || *owner.BlockOwnerDeletion {
+		t.Fatalf("mutable report must retain exact ownership without blocking Job foreground deletion: %+v", report.OwnerReferences)
+	}
+	// Model a finalizer set through the worker's report update permission.
+	report.Finalizers = []string{"worker.example.com/retain"}
+	must(t, f.live.Update(f.ctx, report))
+	out, err := f.attempts.Stop(f.ctx, f.key)
+	must(t, err)
+	if out.Stopped {
+		t.Fatal("Job still exists")
+	}
+	// Envtest has no GC controller: mark the retained dependent for deletion
+	// and complete owner foreground deletion while that dependent still exists.
+	must(t, f.live.Delete(f.ctx, report))
+	f.finishForeground(t)
+	out, err = f.attempts.Stop(f.ctx, f.key)
+	must(t, err)
+	f.get(t, report)
+	if !out.Stopped || report.DeletionTimestamp.IsZero() || len(report.Finalizers) != 1 {
+		t.Fatalf("retained nonblocking report interfered with execution retirement: result=%+v report=%+v", out, report.ObjectMeta)
+	}
+}
+
+func TestPermitReplayKeepsIdentityAcrossWriterEpoch(t *testing.T) {
+	f := newLifecycleFixture(t)
+	must(t, f.lifecycle.Admit(f.ctx, f.job))
+	pod := f.pod(t, f.native(t), "selected")
+	_, err := f.attempts.Ensure(f.ctx, f.job, f.key)
+	must(t, err)
+	f.bind(t, pod, f.node(t))
+	f.runningGate(t, pod)
+	entered, release := f.park(t, http.MethodPut, "/configmaps/"+f.base()+"-ctl")
+	old := make(chan error, 1)
+	go func() { _, err := f.attempts.Ensure(f.ctx, f.job, f.key); old <- err }()
+	select {
+	case <-entered:
+	case err := <-old:
+		t.Fatalf("did not reach original permit publication: %v", err)
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
+	authorized := f.hold(t)
+	if authorized.PermittedAt.IsZero() || f.permit(t) != "" {
+		t.Fatal("fixture did not pause between durable authorization and publication")
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: f.job.Namespace, Name: "ledger"}}
+	f.get(t, cm)
+	store, err := ledger.NewStore(lifecycleEnv.Config, cm.Namespace, cm.Name, cm.UID, "")
+	must(t, err)
+	s, err := store.BeginEpoch(f.ctx, "new-writer")
+	must(t, err)
+	attempts := execution.NewAttempts(f.live, store, f.job.Namespace, s.State.Epoch,
+		execution.PoolConfig{GateImage: "controller:v2", NodeSelector: map[string]string{"pool": "dedicated"}})
+	f.get(t, pod)
+	pod.Status.InitContainerStatuses = nil // The gate is no longer known to be running.
+	must(t, f.live.Status().Update(f.ctx, pod))
+	_, err = attempts.Ensure(f.ctx, f.job, f.key)
+	must(t, err)
+	if f.permit(t) != "" {
+		t.Fatal("replay published a permit without evidence of a running gate")
+	}
+	f.runningGate(t, pod)
+	_, err = attempts.Ensure(f.ctx, f.job, f.key)
+	must(t, err)
+	close(release)
+	if err := <-old; !apierrors.IsConflict(err) {
+		t.Fatalf("delayed original writer should conflict after replay, got %v", err)
+	}
+	if h := f.hold(t); h != authorized || f.permit(t) != pod.UID {
+		t.Fatalf("new epoch changed authorized execution identity or timestamp: %+v -> %+v", authorized, h)
+	}
+}
+
 func TestCancelDuringAdmissionCannotStartStaleJob(t *testing.T) {
 	for _, method := range []string{http.MethodPut, http.MethodPost} {
 		t.Run(method, func(t *testing.T) {
@@ -276,6 +457,7 @@ func TestCancelDuringAdmissionFencesDelayedPermitWrite(t *testing.T) {
 	_, err := f.attempts.Ensure(f.ctx, f.job, f.key)
 	must(t, err)
 	f.bind(t, pod, f.node(t))
+	f.runningGate(t, pod)
 	entered, release := f.park(t, http.MethodPut, "/configmaps/"+f.base()+"-ctl")
 	result := make(chan error, 1)
 	go func() { _, err := f.attempts.Ensure(f.ctx, f.job, f.key); result <- err }()
@@ -442,6 +624,14 @@ func (f *lifecycleFixture) bind(t *testing.T, pod *corev1.Pod, node *corev1.Node
 	must(t, f.live.SubResource("binding").Create(f.ctx, pod, binding))
 }
 
+func (f *lifecycleFixture) runningGate(t *testing.T, pod *corev1.Pod) {
+	t.Helper()
+	f.get(t, pod)
+	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "permit", ContainerID: "containerd://gate",
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}}
+	must(t, f.live.Status().Update(f.ctx, pod))
+}
+
 func (f *lifecycleFixture) hold(t *testing.T) ledger.Hold {
 	t.Helper()
 	snapshot, err := f.store.Load(f.ctx)
@@ -473,6 +663,7 @@ func (f *lifecycleFixture) permitted(t *testing.T) (*corev1.Pod, *corev1.Node) {
 	f.get(t, pod)
 	node := f.node(t)
 	f.bind(t, pod, node)
+	f.runningGate(t, pod)
 	_, err = f.attempts.Ensure(f.ctx, f.job, f.key)
 	must(t, err)
 	if f.permit(t) != pod.UID {

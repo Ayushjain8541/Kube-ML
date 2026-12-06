@@ -2,7 +2,6 @@ package execution_test
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -92,30 +91,32 @@ func TestAttemptJobStartsSuspended(t *testing.T) {
 }
 
 func TestAttemptJobGateRejectsWrongPodOrAttempt(t *testing.T) {
-	for _, tt := range []struct {
-		name, data string
-		permitted  bool
-	}{
-		{"wrong pod", `{"attemptId":"job/7","permitPodUid":"duplicate"}`, false},
-		{"wrong attempt", `{"attemptId":"job/8","permitPodUid":"selected"}`, false},
-		{"malformed control", `{"attemptId":"job/7","permitPodUid":}`, false},
-		{"exact authorization", `{"attemptId":"job/7","permitPodUid":"selected"}`, true},
+	for _, tt := range []struct{ name, data string }{
+		{"wrong pod", `{"attemptId":"job/7","permitPodUid":"duplicate"}`},
+		{"wrong attempt", `{"attemptId":"job/8","permitPodUid":"selected"}`},
+		{"malformed JSON", `{"attemptId":"job/7","permitPodUid":}`},
+		{"invalid field type", `{"attemptId":"job/7","permitPodUid":17}`},
+		{"duplicate permit field", `{"attemptId":"job/7","permitPodUid":"duplicate","permitPodUid":"selected"}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			err := execution.WaitForPermit(ctx, func(_ context.Context, name string, _ metav1.GetOptions) (*corev1.ConfigMap, error) {
-				if name != "km-job-7-ctl" {
-					t.Fatalf("requested another ConfigMap: %s", name)
+			polls := 0
+			const valid = `{"attemptId":"job/7","permitPodUid":"selected","mustRestore":false,"allowOlderFallback":false,"retainVersions":2}`
+			err := execution.WaitForPermit(ctx, func(ctx context.Context, name string, _ metav1.GetOptions) (*corev1.ConfigMap, error) {
+				if name != "km-job-7-ctl" || ctx.Err() != nil {
+					t.Fatalf("gate did not poll the own ConfigMap with a live context: name=%s context=%v", name, ctx.Err())
 				}
-				// Give each rejection exactly one direct read before cancellation.
-				if !tt.permitted {
-					cancel()
+				polls++
+				raw := valid
+				if polls == 1 {
+					raw = tt.data
 				}
-				return &corev1.ConfigMap{Data: map[string]string{"control.json": tt.data}}, nil
+				return &corev1.ConfigMap{Data: map[string]string{"control.json": raw}}, nil
 			}, "km-job-7-ctl", "job/7", "selected")
-			if tt.permitted && err != nil || !tt.permitted && !errors.Is(err, context.Canceled) {
-				t.Fatalf("permitted=%v, wait result=%v", tt.permitted, err)
+			if err != nil || polls != 2 {
+				t.Fatalf("bad control must not authorize the gate; want success on valid second response, polls=%d err=%v", polls, err)
 			}
 		})
 	}

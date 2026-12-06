@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	api "kubeml.dev/scheduler/api/v1alpha1"
@@ -22,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	strictjson "sigs.k8s.io/json"
 )
 
 var ErrUnauthorized = errors.New("native attempt is not authorized")
@@ -166,6 +168,9 @@ func assetMatches(existing, wanted client.Object, training *api.TrainingJob, nat
 			ctl, err := readControl(obj, key)
 			return err == nil && ctl.RetainVersions > 0 && obj.Annotations[drainMarker] == ""
 		}
+		if obj.Name == ReportName(key) {
+			return !ptr.Deref(metav1.GetControllerOfNoCopy(obj).BlockOwnerDeletion, false)
+		}
 	}
 	return true
 }
@@ -200,25 +205,28 @@ func (a *Attempts) advancePod(ctx context.Context, native *batchv1.Job, h ledger
 	if err != nil {
 		return Observation{}, err
 	}
-	if pod == nil || !pod.DeletionTimestamp.IsZero() || terminalPhase(pod.Status.Phase) {
+	if pod == nil {
 		return a.observe(ctx, h)
 	}
-	if !slices.Contains(pod.Finalizers, podFinalizer) {
-		if _, _, err := a.authorizeStart(ctx, h); err != nil {
-			return Observation{}, err
+	publishable := pod.DeletionTimestamp.IsZero() && !terminalPhase(pod.Status.Phase)
+	if publishable {
+		if !slices.Contains(pod.Finalizers, podFinalizer) {
+			if _, _, err := a.authorizeStart(ctx, h); err != nil {
+				return Observation{}, err
+			}
+			pod.Finalizers = append(pod.Finalizers, podFinalizer)
+			if err := a.live.Update(ctx, pod); err != nil {
+				return Observation{}, err
+			}
 		}
-		pod.Finalizers = append(pod.Finalizers, podFinalizer)
-		if err := a.live.Update(ctx, pod); err != nil {
-			return Observation{}, err
-		}
-	}
-	if hasSchedulingGate(pod) {
-		if _, _, err := a.authorizeStart(ctx, h); err != nil {
-			return Observation{}, err
-		}
-		pod.Spec.SchedulingGates = slices.DeleteFunc(pod.Spec.SchedulingGates, func(g corev1.PodSchedulingGate) bool { return g.Name == schedulingGate })
-		if err := a.live.Update(ctx, pod); err != nil {
-			return Observation{}, err
+		if hasSchedulingGate(pod) {
+			if _, _, err := a.authorizeStart(ctx, h); err != nil {
+				return Observation{}, err
+			}
+			pod.Spec.SchedulingGates = slices.DeleteFunc(pod.Spec.SchedulingGates, func(g corev1.PodSchedulingGate) bool { return g.Name == schedulingGate })
+			if err := a.live.Update(ctx, pod); err != nil {
+				return Observation{}, err
+			}
 		}
 	}
 	if pod.Spec.NodeName == "" || len(pod.Spec.SchedulingGates) != 0 {
@@ -229,9 +237,11 @@ func (a *Attempts) advancePod(ctx context.Context, native *batchv1.Job, h ledger
 	if err != nil {
 		return Observation{}, err
 	}
-	if !found || nodeUnavailable(&node) || (h.Node.UID != "" && h.Node != identity(&node)) {
+	if !found || (h.Node.UID != "" && h.Node != identity(&node)) {
 		obs := observation(h, native, pod)
-		obs.Reason = ReasonNodeLost
+		if obs.WorkerExitCode == nil {
+			obs.Reason = ReasonNodeLost
+		}
 		return obs, nil
 	}
 	for name, value := range a.pool.NodeSelector {
@@ -239,13 +249,33 @@ func (a *Attempts) advancePod(ctx context.Context, native *batchv1.Job, h ledger
 			return Observation{}, fmt.Errorf("%w: pod bound outside the dedicated pool", ErrUnauthorized)
 		}
 	}
-	if h.PermittedAt.IsZero() {
+	if h.Node.UID == "" {
 		snapshot, _, err := a.authorizeStart(ctx, h)
 		if err != nil {
 			return Observation{}, err
 		}
-		if h.Node.UID == "" {
-			h.Node, h.BoundAt = identity(&node), atLeast(h.ReservedAt)
+		// Placement starts the startup clock even if volumes, the gate image,
+		// or the runtime have not let the init container start yet.
+		h.Node, h.BoundAt = identity(&node), atLeast(h.ReservedAt)
+		if _, err := a.save(ctx, snapshot, h); err != nil {
+			return Observation{}, err
+		}
+	}
+	if !publishable {
+		return a.observe(ctx, h)
+	}
+	if nodeUnavailable(&node) || podNodeLost(pod) {
+		obs := observation(h, native, pod)
+		obs.Reason = ReasonNodeLost
+		return obs, nil
+	}
+	if h.PermittedAt.IsZero() {
+		if !gateRunning(pod, native) {
+			return observation(h, native, pod), nil
+		}
+		snapshot, _, err := a.authorizeStart(ctx, h)
+		if err != nil {
+			return Observation{}, err
 		}
 		h.PermittedAt = atLeast(h.BoundAt)
 		if _, err := a.save(ctx, snapshot, h); err != nil {
@@ -291,6 +321,11 @@ func (a *Attempts) publish(ctx context.Context, h ledger.Hold) error {
 		len(pod.Spec.SchedulingGates) != 0 || !slices.Contains(pod.Finalizers, podFinalizer) {
 		return ErrUnauthorized
 	}
+	// Replaying a durable authorization must not publish a missing permit
+	// to a Pod whose init gate is no longer known to be running.
+	if !gateRunning(pod, job) || podNodeLost(pod) {
+		return nil
+	}
 	var node corev1.Node
 	found, err := a.get(ctx, client.ObjectKey{Name: h.Node.Name}, &node)
 	if err != nil {
@@ -305,6 +340,28 @@ func (a *Attempts) publish(ctx context.Context, h ledger.Hold) error {
 		return err
 	}
 	return a.writePermit(ctx, cm, h.Pod.UID)
+}
+
+func isPermitGate(c corev1.Container) bool {
+	return c.Name == gateName && c.RestartPolicy == nil &&
+		len(c.Args) == 0 && len(c.Command) == 1 && c.Command[0] == "/pod-gate"
+}
+
+func gateRunning(pod *corev1.Pod, job *batchv1.Job) bool {
+	// The exact recorded Job pins the gate image for this attempt. A new
+	// controller tenure may configure a different image for future Jobs.
+	inits := job.Spec.Template.Spec.InitContainers
+	i := slices.IndexFunc(inits, isPermitGate)
+	if i < 0 || !slices.ContainsFunc(pod.Spec.InitContainers, func(c corev1.Container) bool {
+		return isPermitGate(c) && c.Image == inits[i].Image
+	}) {
+		return false
+	}
+	return slices.ContainsFunc(pod.Status.InitContainerStatuses, func(s corev1.ContainerStatus) bool {
+		runtime, id, hasSeparator := strings.Cut(s.ContainerID, "://")
+		return s.Name == gateName && s.State.Running != nil && !s.State.Running.StartedAt.IsZero() &&
+			hasSeparator && runtime != "" && id != ""
+	})
 }
 
 func (a *Attempts) writePermit(ctx context.Context, cm *corev1.ConfigMap, podUID types.UID) error {
@@ -326,11 +383,16 @@ func (a *Attempts) writePermit(ctx context.Context, cm *corev1.ConfigMap, podUID
 }
 
 func readControl(cm *corev1.ConfigMap, key ledger.AttemptKey) (Control, error) {
+	return parseControl(cm.Data[ControlDataKey], AttemptID(key))
+}
+
+func parseControl(raw, attempt string) (Control, error) {
 	var ctl Control
-	if err := json.Unmarshal([]byte(cm.Data[ControlDataKey]), &ctl); err != nil {
-		return ctl, err
+	issues, err := strictjson.UnmarshalStrict([]byte(raw), &ctl, strictjson.DisallowDuplicateFields)
+	if err != nil || len(issues) != 0 {
+		return ctl, errors.Join(append(issues, err)...)
 	}
-	if ctl.AttemptID != AttemptID(key) {
+	if ctl.AttemptID != attempt {
 		return ctl, ErrUnauthorized
 	}
 	return ctl, nil
@@ -351,9 +413,8 @@ func WaitForPermit(ctx context.Context, get func(context.Context, string, metav1
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		var control Control
-		err = json.Unmarshal([]byte(cm.Data[ControlDataKey]), &control)
-		return err == nil && cm.Annotations[drainMarker] == "" && control.AttemptID == attempt && control.PermitPodUID == pod, nil
+		control, err := parseControl(cm.Data[ControlDataKey], attempt)
+		return err == nil && cm.Annotations[drainMarker] == "" && control.PermitPodUID == pod, nil
 	})
 }
 
