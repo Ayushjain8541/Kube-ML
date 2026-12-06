@@ -1,0 +1,15 @@
+replicaCount: 1
+image:
+  repository: ghcr.io/kubeml/controller
+  # Empty uses the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+pool:
+  capacity:
+    cpuMilli: 4000
+    memoryBytes: 8589934592
+    gpus: 0
+  # Label only nodes dedicated to this scheduler, or replace this selector.
+  nodeSelector:
+    scheduling.kubeml.io/pool: training
+  tolerations: []

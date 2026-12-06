@@ -1,0 +1,23 @@
+domain: kubeml.io
+layout:
+- go.kubebuilder.io/v4
+projectName: scheduler
+repo: kubeml.dev/scheduler
+resources:
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: kubeml.io
+  group: scheduling
+  kind: TrainingJob
+  path: kubeml.dev/scheduler/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: kubeml.io
+  group: scheduling
+  kind: TrainingQueue
+  path: kubeml.dev/scheduler/api/v1alpha1
+  version: v1alpha1
+version: "3"
