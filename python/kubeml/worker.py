@@ -1,0 +1,189 @@
+"""Worker-side attempt control, checkpoint acknowledgement and telemetry."""
+
+import ipaddress
+import json
+import os
+import re
+import signal
+import ssl
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Protocol
+from urllib.error import HTTPError
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from .checkpoint import CheckpointStore, CheckpointWriteError, Manifest, Version
+from .protocol import Control, Progress, _field
+
+_PROJECTED_TOKEN = Path("/var/run/kubeml/token/token")
+_PROJECTED_CA = Path("/var/run/kubeml/token/ca.crt")
+_CHECKPOINT_ROOT = Path("/checkpoints")
+_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+_ATTEMPT_NUMBER = re.compile(r"[1-9][0-9]*")
+
+
+class _Transport(Protocol):
+    def __call__(self, method: str, path: str, body: dict | None = None) -> dict: ...
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    # Never send the pod's bearer token to a redirect target.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _KubernetesREST:
+    def __init__(self):
+        address = ipaddress.ip_address(os.environ["KUBERNETES_SERVICE_HOST"])
+        port = int(os.environ.get("KUBERNETES_SERVICE_PORT_HTTPS") or os.environ["KUBERNETES_SERVICE_PORT"])
+        if not 1 <= port <= 65535:
+            raise ValueError("invalid Kubernetes service port")
+        host = f"[{address}]" if address.version == 6 else str(address)
+        self._origin = f"https://{host}:{port}"
+        context = ssl.create_default_context(cafile=str(_PROJECTED_CA))
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect(), HTTPSHandler(context=context))
+
+    def __call__(self, method: str, path: str, body: dict | None = None) -> dict:
+        token = _PROJECTED_TOKEN.read_text(encoding="utf-8").strip()
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/merge-patch+json"
+            data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        request = Request(self._origin + path, method=method, data=data, headers=headers)
+        with self._opener.open(request, timeout=5) as response:
+            return json.load(response)
+
+
+def _document(config_map: dict, key: str, *, optional: bool = False) -> dict | None:
+    encoded = (config_map.get("data") or {}).get(key)
+    if encoded is None and optional:
+        return None
+    if not isinstance(encoded, str):
+        raise ValueError(f"missing ConfigMap data: {key}")
+    value = json.loads(encoded)
+    if not isinstance(value, dict):
+        raise ValueError(f"invalid ConfigMap JSON object: {key}")
+    return value
+
+
+class Worker:
+    """Single trainer's control and report session for one pod attempt.
+
+    Call ``poll`` once per second and perform checkpoint I/O on the trainer
+    thread at a safe boundary. The signal handler only marks termination.
+    """
+
+    def __init__(
+        self, *, store: CheckpointStore, attempt_id: str, attempt: int, pod_uid: str,
+        control_path: str, report_path: str, transport: _Transport,
+    ):
+        self.store = store
+        self.attempt_id = attempt_id
+        self.attempt = attempt
+        self.pod_uid = pod_uid
+        self.termination_requested = False
+        self._control_path = control_path
+        self._report_path = report_path
+        self._transport = transport
+        self._seq = 0
+        self._request_id: str | None = None
+        self._ack_request_id: str | None = None
+        self._checkpoint: Manifest | None = None
+        self._write_ms = 0
+
+    @classmethod
+    def from_env(
+        cls, *, transport: _Transport | None = None, checkpoint_root: Path = _CHECKPOINT_ROOT,
+    ) -> "Worker":
+        job_uid = os.environ["KUBEML_JOB_UID"]
+        attempt_id = os.environ["KUBEML_ATTEMPT_ID"]
+        uid, _, number = attempt_id.partition("/")
+        if uid != job_uid or not _NAME.fullmatch(uid) or not _ATTEMPT_NUMBER.fullmatch(number):
+            raise ValueError("invalid worker attempt identity")
+        namespace = os.environ["KUBEML_NAMESPACE"]
+        pod_uid = os.environ["KUBEML_POD_UID"]
+        if not _NAME.fullmatch(namespace) or not pod_uid:
+            raise ValueError("invalid worker namespace or pod identity")
+        attempt_base = f"km-{job_uid.replace('-', '')}-{number}"
+        control = os.environ["KUBEML_CONTROL_NAME"]
+        report = os.environ["KUBEML_REPORT_NAME"]
+        if (control, report) != (f"{attempt_base}-ctl", f"{attempt_base}-report"):
+            raise ValueError("ConfigMap names do not match worker attempt identity")
+        prefix = f"/api/v1/namespaces/{namespace}/configmaps/"
+        worker = cls(
+            store=CheckpointStore(checkpoint_root, job_uid), attempt_id=attempt_id, attempt=int(number),
+            pod_uid=pod_uid, control_path=prefix + control, report_path=prefix + report,
+            transport=_KubernetesREST() if transport is None else transport,
+        )
+        signal.signal(signal.SIGTERM, worker._on_sigterm)
+        return worker
+
+    def _on_sigterm(self, _signum, _frame) -> None:
+        self.termination_requested = True
+
+    def poll(self) -> Control:
+        config_map = self._transport("GET", self._control_path)
+        control = Control._parse(_document(config_map, "control.json"))
+        if control.attempt_id != self.attempt_id:
+            raise ValueError("control ConfigMap belongs to another attempt")
+        request = control.checkpoint_request
+        request_id = request.id if request is not None and control.permit_pod_uid == self.pod_uid else None
+        if self._request_id != request_id:
+            self._request_id = request_id
+            self._ack_request_id = None
+        return control
+
+    def checkpoint(
+        self, version: Version, step: int, active_ms: int, write_payload: Callable[[Path], None],
+    ) -> Manifest:
+        """Commit a bundle and associate it with the request observed before saving."""
+        if version.attempt != self.attempt or (self._checkpoint and version <= self._checkpoint.version):
+            raise CheckpointWriteError("checkpoint version must advance within the current attempt")
+        request_id = self._request_id
+        start = time.perf_counter_ns()
+        manifest = self.store.publish(version, step, active_ms, write_payload)
+        self._write_ms = (time.perf_counter_ns() - start) // 1_000_000
+        self._checkpoint = manifest
+        self._ack_request_id = request_id if self._request_id == request_id else None
+        return manifest
+
+    def report(self, progress: Progress) -> None:
+        """Update only this attempt's report, retrying resourceVersion conflicts."""
+        report = progress._document()
+        report["attemptId"] = self.attempt_id
+        if checkpoint := self._checkpoint:
+            report["checkpoint"] = {
+                "attempt": checkpoint.version.attempt, "sequence": checkpoint.version.sequence,
+                "step": checkpoint.step, "activeMillis": checkpoint.active_ms, "writeMillis": self._write_ms,
+            }
+            if self._ack_request_id is not None:
+                report["ackRequestId"] = self._ack_request_id
+
+        for retry in range(5):
+            config_map = self._transport("GET", self._report_path)
+            current = _document(config_map, "report.json", optional=True)
+            previous_seq = 0
+            if current is not None:
+                if _field(current, "attemptId", str) != self.attempt_id:
+                    raise ValueError("report ConfigMap belongs to another attempt")
+                previous_seq = _field(current, "seq", int)
+            seq = max(self._seq, previous_seq) + 1
+            report["seq"] = seq
+            resource_version = _field(config_map.get("metadata") or {}, "resourceVersion", str)
+            if not resource_version:
+                raise ValueError("report ConfigMap is missing metadata.resourceVersion")
+            patch = {
+                "metadata": {"resourceVersion": resource_version},
+                "data": {"report.json": json.dumps(report, separators=(",", ":"))},
+            }
+            try:
+                self._transport("PATCH", self._report_path, patch)
+            except HTTPError as error:
+                if error.code != 409 or retry == 4:
+                    raise
+                error.close()
+            else:
+                self._seq = seq
+                return
