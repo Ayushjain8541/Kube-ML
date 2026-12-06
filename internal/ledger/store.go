@@ -2,6 +2,8 @@ package ledger
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strings"
@@ -22,7 +24,8 @@ import (
 )
 
 const (
-	stateKey = "state.json"
+	stateKey              = "state.json"
+	stateDigestAnnotation = "scheduling.kubeml.io/state-sha256"
 	// ManagedLabel identifies execution objects, including orphaned Pods whose
 	// Job disappeared. Set it to "true" on Jobs and their Pod templates.
 	ManagedLabel = "scheduling.kubeml.io/managed"
@@ -41,7 +44,12 @@ type token struct {
 	epoch   Epoch
 }
 
+// acquiring has epoch number zero, which is never persisted.
+var acquiring Epoch
+
 // Store exclusively uses direct API requests, never a manager's cached client.
+// Construct a fresh Store for each tenure; old callbacks must not share a
+// Store that can acquire newer writer authority.
 type Store struct {
 	client           client.Client
 	key              client.ObjectKey
@@ -81,7 +89,7 @@ func (s *Store) Load(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	state, err := decode(cm.UID, cm.Data[stateKey])
+	state, err := readState(cm)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -94,18 +102,23 @@ func (s *Store) BeginEpoch(ctx context.Context, leader string) (Snapshot, error)
 	if strings.TrimSpace(leader) == "" {
 		return Snapshot{}, invalid("empty leader identity")
 	}
+	if !s.writerEpoch.CompareAndSwap(nil, &acquiring) {
+		return Snapshot{}, ErrConflict
+	}
+	defer s.writerEpoch.CompareAndSwap(&acquiring, nil)
 	cm, err := s.get(ctx)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	var state State
-	if s.bootstrapVersion != "" && cm.ResourceVersion == s.bootstrapVersion && len(cm.Data) == 0 && len(cm.BinaryData) == 0 {
+	if _, hasDigest := cm.Annotations[stateDigestAnnotation]; !hasDigest && s.bootstrapVersion != "" &&
+		cm.ResourceVersion == s.bootstrapVersion && len(cm.Data) == 0 && len(cm.BinaryData) == 0 {
 		if err := s.checkBootstrap(ctx); err != nil {
 			return Snapshot{}, err
 		}
 		state = State{SchemaVersion: SchemaVersion, Holds: make(map[AttemptKey]Hold)}
 	} else {
-		state, err = decode(cm.UID, cm.Data[stateKey])
+		state, err = readState(cm)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -119,12 +132,7 @@ func (s *Store) BeginEpoch(ctx context.Context, leader string) (Snapshot, error)
 		return Snapshot{}, err
 	}
 	acquired := result.State.Epoch
-	// A late response to an earlier acquisition must not replace a newer one.
-	for previous := s.writerEpoch.Load(); previous == nil || previous.Number < acquired.Number; previous = s.writerEpoch.Load() {
-		if s.writerEpoch.CompareAndSwap(previous, &acquired) {
-			break
-		}
-	}
+	s.writerEpoch.Store(&acquired)
 	return result, nil
 }
 
@@ -234,7 +242,7 @@ func (s *Store) current(ctx context.Context, from Snapshot) (*corev1.ConfigMap, 
 	if err != nil {
 		return nil, State{}, err
 	}
-	state, err := decode(cm.UID, cm.Data[stateKey])
+	state, err := readState(cm)
 	if err != nil {
 		return nil, State{}, err
 	}
@@ -260,6 +268,10 @@ func (s *Store) write(ctx context.Context, cm *corev1.ConfigMap, state State) (S
 		cm.Data = make(map[string]string, 1)
 	}
 	cm.Data[stateKey] = string(data)
+	if cm.Annotations == nil {
+		cm.Annotations = make(map[string]string, 1)
+	}
+	cm.Annotations[stateDigestAnnotation] = stateDigest(data)
 	// cm is the live object, including its UID and exact resourceVersion.
 	if err := s.client.Update(ctx, cm); err != nil {
 		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
@@ -268,11 +280,28 @@ func (s *Store) write(ctx context.Context, cm *corev1.ConfigMap, state State) (S
 		return Snapshot{}, fmt.Errorf("write ledger ConfigMap %s: %w", s.key, err)
 	}
 	// Return the persisted state, not the caller's mutable map or decision.
-	stored, err := decode(cm.UID, cm.Data[stateKey])
+	stored, err := readState(cm)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	return snapshot(cm, stored), nil
+}
+
+func readState(cm *corev1.ConfigMap) (State, error) {
+	raw := cm.Data[stateKey]
+	if len(raw) == 0 || len(raw) > maxStateBytes {
+		return State{}, invalid("missing or oversized state.json")
+	}
+	data := []byte(raw)
+	if cm.Annotations[stateDigestAnnotation] != stateDigest(data) {
+		return State{}, invalid("state.json does not match the current ledger digest")
+	}
+	return decode(cm.UID, data)
+}
+
+func stateDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 func snapshot(cm *corev1.ConfigMap, state State) Snapshot {

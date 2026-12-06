@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	podresource "k8s.io/component-helpers/resource"
 )
 
 type Resources = api.Resources
@@ -73,12 +74,17 @@ func Reserved(holds []Reservation) (Resources, error) {
 // are pending or draining. This is an observation, not another admission charge.
 func Occupied(pods []corev1.Pod) (Resources, error) {
 	var sum Resources
+	// Use the scheduler's 1.34 request math, including allocated and applied
+	// resources during an in-place resize. Add overhead below without
+	// mutating any pod-level quantities aliased by the returned map.
+	opts := podresource.PodResourcesOptions{UseStatusResources: true, ExcludeOverhead: true}
 	for i := range pods {
 		p := &pods[i]
 		if p.Spec.NodeName == "" || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		r, err := podRequests(&p.Spec)
+		opts.Reuse = podresource.PodRequests(p, opts)
+		r, err := requests(opts.Reuse, p.Spec.Overhead)
 		if err == nil {
 			sum, err = Add(sum, r)
 		}
@@ -89,71 +95,16 @@ func Occupied(pods []corev1.Pod) (Resources, error) {
 	return sum, nil
 }
 
-func podRequests(p *corev1.PodSpec) (Resources, error) {
-	var running, initPeak, sidecars Resources
-	for i := range p.InitContainers {
-		c := &p.InitContainers[i]
-		r, err := requests(c.Resources.Requests)
-		if err != nil {
-			return Resources{}, err
-		}
-		withSidecars, err := Add(sidecars, r)
-		if err != nil {
-			return Resources{}, err
-		}
-		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
-			sidecars = withSidecars
-		}
-		initPeak = maxResources(initPeak, withSidecars)
-	}
-	running = sidecars
-	for i := range p.Containers {
-		r, err := requests(p.Containers[i].Resources.Requests)
-		if err != nil {
-			return Resources{}, err
-		}
-		running, err = Add(running, r)
-		if err != nil {
-			return Resources{}, err
-		}
-	}
-	r := maxResources(running, initPeak)
-	if p.Resources != nil {
-		var err error
-		if cpu, found := p.Resources.Requests[corev1.ResourceCPU]; found {
-			r.CPUMilli, err = inUnits(cpu, resource.Milli)
-			if err != nil {
-				return Resources{}, err
-			}
-		}
-		if memory, found := p.Resources.Requests[corev1.ResourceMemory]; found {
-			r.MemoryBytes, err = inUnits(memory, 0)
-			if err != nil {
-				return Resources{}, err
-			}
-		}
-	}
-	overhead, err := requests(p.Overhead)
-	if err != nil {
-		return Resources{}, err
-	}
-	return Add(r, overhead)
-}
-
-func maxResources(a, b Resources) Resources {
-	return Resources{CPUMilli: max(a.CPUMilli, b.CPUMilli), MemoryBytes: max(a.MemoryBytes, b.MemoryBytes), GPUs: max(a.GPUs, b.GPUs)}
-}
-
-func requests(list corev1.ResourceList) (Resources, error) {
-	cpu, err := inUnits(list[corev1.ResourceCPU], resource.Milli)
+func requests(list, overhead corev1.ResourceList) (Resources, error) {
+	cpu, err := inUnits(withOverhead(list[corev1.ResourceCPU], overhead[corev1.ResourceCPU]), resource.Milli)
 	if err != nil {
 		return Resources{}, fmt.Errorf("CPU request: %w", err)
 	}
-	memory, err := inUnits(list[corev1.ResourceMemory], 0)
+	memory, err := inUnits(withOverhead(list[corev1.ResourceMemory], overhead[corev1.ResourceMemory]), 0)
 	if err != nil {
 		return Resources{}, fmt.Errorf("memory request: %w", err)
 	}
-	gpu := list["nvidia.com/gpu"]
+	gpu := withOverhead(list["nvidia.com/gpu"], overhead["nvidia.com/gpu"])
 	gpus, err := inUnits(gpu, 0)
 	if err != nil {
 		return Resources{}, fmt.Errorf("GPU request: %w", err)
@@ -164,6 +115,16 @@ func requests(list corev1.ResourceList) (Resources, error) {
 	return Resources{CPUMilli: cpu, MemoryBytes: memory, GPUs: gpus}, nil
 }
 
+func withOverhead(q, overhead resource.Quantity) resource.Quantity {
+	if !overhead.IsZero() {
+		q = q.DeepCopy()
+		q.Add(overhead)
+	}
+	return q
+}
+
+// Check the aggregate Quantity before rounding into int64; Kubernetes
+// Quantity aggregation uses exact decimal arithmetic for large sums.
 func inUnits(q resource.Quantity, scale resource.Scale) (int64, error) {
 	if q.IsZero() {
 		return 0, nil

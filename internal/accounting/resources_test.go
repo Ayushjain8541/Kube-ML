@@ -38,6 +38,31 @@ func TestOccupiedIncludesRestartableInitAndOverhead(t *testing.T) {
 	}
 }
 
+func TestOccupiedCountsInPlaceResize(t *testing.T) {
+	for _, tt := range []struct {
+		name              string
+		allocated, actual string
+		want              int64
+	}{
+		{"pending downsize", "2", "2", 2000},
+		{"in-progress downsize", "1", "2", 2000},
+		{"completed downsize", "1", "1", 1000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := pod("node", corev1.PodRunning, "1")
+			p.Spec.Containers[0].Name = "trainer"
+			actual := requests(tt.actual, "0", "0")
+			p.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name: "trainer", Resources: &actual, AllocatedResources: requests(tt.allocated, "0", "0").Requests,
+			}}
+			got, err := accounting.Occupied([]corev1.Pod{p})
+			if want := (api.Resources{CPUMilli: tt.want}); err != nil || got != want {
+				t.Fatalf("Occupied = %+v, %v; want %+v", got, err, want)
+			}
+		})
+	}
+}
+
 func TestResourceOverflow(t *testing.T) {
 	if _, err := accounting.Reserved([]accounting.Reservation{
 		{Resources: api.Resources{MemoryBytes: math.MaxInt64}}, {Resources: api.Resources{MemoryBytes: 1}},

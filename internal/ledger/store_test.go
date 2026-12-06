@@ -2,7 +2,9 @@ package ledger_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -66,6 +68,92 @@ func TestLedgerEpochFencesOldWriter(t *testing.T) {
 	got, err := nextStore.Load(ctx)
 	ok(t, err)
 	onlyHold(t, got, h)
+}
+
+func TestLedgerStoreHasOneLeadershipTenure(t *testing.T) {
+	ctx, _, cm := fixture(t)
+	cfg, arm, parked, release := parkLedgerWrite(cm.Name)
+	store, err := ledger.NewStore(cfg, cm.Namespace, cm.Name, cm.UID, cm.ResourceVersion)
+	ok(t, err)
+	arm.Store(true)
+	first := make(chan error, 1)
+	go func() {
+		_, err := store.BeginEpoch(ctx, "first")
+		first <- err
+	}()
+	select {
+	case <-parked:
+	case err := <-first:
+		t.Fatalf("first epoch returned before its CAS: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, concurrentErr := store.BeginEpoch(ctx, "concurrent")
+	close(release)
+	isError(t, concurrentErr, ledger.ErrConflict)
+	ok(t, <-first)
+	_, err = store.BeginEpoch(ctx, "second")
+	isError(t, err, ledger.ErrConflict)
+	got, err := store.Load(ctx)
+	ok(t, err)
+	if got.State.Epoch != (ledger.Epoch{Number: 1, Leader: "first"}) {
+		t.Fatalf("unexpected epoch after repeated acquisition: %+v", got.State.Epoch)
+	}
+}
+
+func TestLedgerEpochCASFencesWriteAfterLastRead(t *testing.T) {
+	ctx, _, cm := fixture(t)
+	cfg, arm, parked, release := parkLedgerWrite(cm.Name)
+	old, err := ledger.NewStore(cfg, cm.Namespace, cm.Name, cm.UID, cm.ResourceVersion)
+	ok(t, err)
+	one := epoch(t, ctx, old, "first")
+	h := hold("first", "a", "a-uid", 1000)
+	one, err = old.Reserve(ctx, one, h, capCPU(2000), capCPU(2000))
+	ok(t, err)
+	arm.Store(true)
+	late := make(chan error, 1)
+	go func() {
+		_, err := old.Reserve(ctx, one, hold("late", "a", "a-uid", 500), capCPU(2000), capCPU(2000))
+		late <- err
+	}()
+	select {
+	case <-parked:
+	case err := <-late:
+		t.Fatalf("old write returned before its CAS: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	next, err := ledger.NewStore(config, cm.Namespace, cm.Name, cm.UID, "")
+	ok(t, err)
+	two := epoch(t, ctx, next, "second")
+	close(release)
+	isError(t, <-late, ledger.ErrConflict)
+	got, err := next.Load(ctx)
+	ok(t, err)
+	onlyHold(t, got, h)
+	if got.ResourceVersion != two.ResourceVersion {
+		t.Fatal("old writer changed the ledger after its epoch was fenced")
+	}
+}
+
+func parkLedgerWrite(name string) (*rest.Config, *atomic.Bool, <-chan struct{}, chan struct{}) {
+	cfg := rest.CopyConfig(config)
+	arm := &atomic.Bool{}
+	parked, release := make(chan struct{}), make(chan struct{})
+	cfg.Wrap(func(transport http.RoundTripper) http.RoundTripper {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPut && strings.HasSuffix(req.URL.Path, "/configmaps/"+name) && arm.Swap(false) {
+				close(parked)
+				select {
+				case <-release:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			}
+			return transport.RoundTrip(req)
+		})
+	})
+	return cfg, arm, parked, release
 }
 
 func TestReservationBudget(t *testing.T) {
@@ -168,7 +256,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestLedgerReleasesOnlyAfterVerifiedStopAndRetirement(t *testing.T) {
-	ctx, store, _ := fixture(t)
+	ctx, store, cm := fixture(t)
 	h := hold("first", "a", "a-uid", 1500)
 	one, err := store.Reserve(ctx, epoch(t, ctx, store, "first"), h, capCPU(2000), capCPU(2000))
 	ok(t, err)
@@ -184,6 +272,8 @@ func TestLedgerReleasesOnlyAfterVerifiedStopAndRetirement(t *testing.T) {
 		Phase:   ledger.DecisionGrace, Deadline: h.PermittedAt.Add(time.Minute), Reason: "higher-priority",
 	}
 	_, err = store.Update(ctx, one, one.State)
+	ok(t, err)
+	store, err = ledger.NewStore(config, cm.Namespace, cm.Name, cm.UID, "")
 	ok(t, err)
 	two := epoch(t, ctx, store, "second")
 	onlyHold(t, two, h)
@@ -205,6 +295,22 @@ func TestLedgerReleasesOnlyAfterVerifiedStopAndRetirement(t *testing.T) {
 	two.State.Holds[h.Key] = h
 	two, err = store.Update(ctx, two, two.State)
 	ok(t, err)
+	for _, tt := range []struct {
+		name    string
+		rewrite func(*ledger.Hold)
+	}{
+		{"permit", func(h *ledger.Hold) { h.PermittedAt = h.BoundAt }},
+		{"stop", func(h *ledger.Hold) { h.Stop.At = h.PermittedAt }},
+		{"retirement", func(h *ledger.Hold) { h.RetiredAt = h.Stop.At }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rewritten := h
+			tt.rewrite(&rewritten)
+			proposed := two.State
+			proposed.Holds = map[ledger.AttemptKey]ledger.Hold{h.Key: rewritten}
+			isError(t, updateErr(ctx, store, two, proposed), ledger.ErrInvalidState)
+		})
+	}
 	two, err = store.Update(ctx, two, next)
 	ok(t, err)
 	_, err = store.Reserve(ctx, two, hold("incoming", "b", "b-uid", 1000), capCPU(2000), capCPU(2000))
@@ -235,7 +341,18 @@ func TestReservationOverflowAndIdentity(t *testing.T) {
 	proposed := one.State
 	proposed.Holds = map[ledger.AttemptKey]ledger.Hold{}
 	isError(t, updateErr(ctx, store, one, proposed), ledger.ErrInvalidState)
-	second := hold("second", "b", "b-uid", 1)
+	got, err := store.Load(ctx)
+	ok(t, err)
+	onlyHold(t, got, first)
+}
+
+func TestReservationUpdateCannotAddHold(t *testing.T) {
+	ctx, store, _ := fixture(t)
+	first := hold("first", "a", "a-uid", 1500)
+	one, err := store.Reserve(ctx, epoch(t, ctx, store, "leader"), first, capCPU(2000), capCPU(2000))
+	ok(t, err)
+	second := hold("second", "b", "b-uid", 1000)
+	proposed := one.State
 	proposed.Holds = map[ledger.AttemptKey]ledger.Hold{first.Key: first, second.Key: second}
 	isError(t, updateErr(ctx, store, one, proposed), ledger.ErrInvalidState)
 	got, err := store.Load(ctx)
@@ -284,12 +401,14 @@ func TestLedgerCorruptedStateRequiresRestoration(t *testing.T) {
 	key := client.ObjectKeyFromObject(cm)
 	ok(t, live.Get(ctx, key, cm))
 	good := cm.Data["state.json"]
+	digest := cm.Annotations[digestKey]
 	for _, damaged := range []string{"", "{", strings.Replace(good, `"schemaVersion":1`, `"schemaVersion":99`, 1), strings.Replace(good, `"schemaVersion":1`, `"schemaVersion":1,"schemaVersion":1`, 1), strings.Repeat(" ", 1<<20-100)} {
 		if damaged == "" {
 			delete(cm.Data, "state.json")
 		} else {
 			cm.Data["state.json"] = damaged
 		}
+		signState(cm, damaged) // Test structural validation even if the checksum is correct.
 		ok(t, live.Update(ctx, cm))
 		restarted, err := ledger.NewStore(config, cm.Namespace, cm.Name, cm.UID, provisionedVersion)
 		ok(t, err)
@@ -299,18 +418,102 @@ func TestLedgerCorruptedStateRequiresRestoration(t *testing.T) {
 		isError(t, err, ledger.ErrInvalidState)
 		isError(t, updateErr(ctx, store, one, one.State), ledger.ErrInvalidState)
 		cm.Data = map[string]string{"state.json": good}
+		signState(cm, good)
 	}
 	ok(t, live.Update(ctx, cm))
-	onlyHold(t, epoch(t, ctx, store, "second"), h)
+	restarted, err := ledger.NewStore(config, cm.Namespace, cm.Name, cm.UID, provisionedVersion)
+	ok(t, err)
+	onlyHold(t, epoch(t, ctx, restarted, "second"), h)
 	ok(t, live.Delete(ctx, cm))
-	_, err = store.BeginEpoch(ctx, "third")
+	_, err = restarted.Load(ctx)
 	isError(t, err, ledger.ErrInvalidState)
-	replacement := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: cm.Namespace, Name: cm.Name}, Data: cm.Data}
+	replacement := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: cm.Namespace, Name: cm.Name, Annotations: map[string]string{digestKey: digest}}, Data: cm.Data}
 	ok(t, live.Create(ctx, replacement))
 	_, err = store.Load(ctx)
 	isError(t, err, ledger.ErrInvalidState)
-	_, err = store.BeginEpoch(ctx, "third")
+	reopened, err := ledger.NewStore(config, cm.Namespace, cm.Name, cm.UID, provisionedVersion)
+	ok(t, err)
+	_, err = reopened.BeginEpoch(ctx, "third")
 	isError(t, err, ledger.ErrInvalidState)
+}
+
+const digestKey = "scheduling.kubeml.io/state-sha256"
+
+func signState(cm *corev1.ConfigMap, data string) {
+	if cm.Annotations == nil {
+		cm.Annotations = make(map[string]string)
+	}
+	cm.Annotations[digestKey] = fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
+}
+
+func TestLedgerRejectsAbsentOrNullHoldResources(t *testing.T) {
+	ctx, store, cm := fixture(t)
+	h := hold("charged", "a", "a-uid", 1500)
+	_, err := store.Reserve(ctx, epoch(t, ctx, store, "first"), h, capCPU(2000), capCPU(2000))
+	ok(t, err)
+	ok(t, live.Get(ctx, client.ObjectKeyFromObject(cm), cm))
+	good := cm.Data["state.json"]
+	for _, tt := range []struct{ name, old, replacement string }{
+		{"missing GPU", `,"gpus":0`, ""},
+		{"null GPU", `"gpus":0`, `"gpus":null`},
+		{"missing CPU", `"cpuMilli":1500,`, ""},
+		{"null CPU", `"cpuMilli":1500`, `"cpuMilli":null`},
+		{"missing memory", `"memoryBytes":1,`, ""},
+		{"null memory", `"memoryBytes":1`, `"memoryBytes":null`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			invalid := strings.Replace(good, tt.old, tt.replacement, 1)
+			if invalid == good {
+				t.Fatal("fixture did not remove the intended value")
+			}
+			cm.Data["state.json"] = invalid
+			signState(cm, invalid)
+			ok(t, live.Update(ctx, cm))
+			_, err := store.Load(ctx)
+			isError(t, err, ledger.ErrInvalidState)
+		})
+	}
+	cm.Data["state.json"] = good
+	signState(cm, good)
+	ok(t, live.Update(ctx, cm))
+	got, err := store.Load(ctx)
+	ok(t, err)
+	onlyHold(t, got, h) // Explicit gpus:0 is valid.
+}
+
+func TestLedgerRejectsStateReplay(t *testing.T) {
+	ctx, old, cm := fixture(t)
+	one := epoch(t, ctx, old, "first")
+	key := client.ObjectKeyFromObject(cm)
+	ok(t, live.Get(ctx, key, cm))
+	earlier := cm.Data["state.json"]
+	h := hold("charged", "a", "a-uid", 1500)
+	_, err := old.Reserve(ctx, one, h, capCPU(2000), capCPU(2000))
+	ok(t, err)
+	newWriter, err := ledger.NewStore(config, cm.Namespace, cm.Name, cm.UID, "")
+	ok(t, err)
+	two := epoch(t, ctx, newWriter, "second")
+	ok(t, live.Get(ctx, key, cm))
+	current := cm.Data["state.json"]
+	cm.Data["state.json"] = earlier
+	ok(t, live.Update(ctx, cm))
+	_, err = old.Load(ctx)
+	isError(t, err, ledger.ErrInvalidState)
+	_, err = old.Reserve(ctx, one, h, capCPU(2000), capCPU(2000))
+	isError(t, err, ledger.ErrInvalidState)
+	isError(t, updateErr(ctx, newWriter, two, two.State), ledger.ErrInvalidState)
+	fresh, err := ledger.NewStore(config, cm.Namespace, cm.Name, cm.UID, "")
+	ok(t, err)
+	_, err = fresh.BeginEpoch(ctx, "third")
+	isError(t, err, ledger.ErrInvalidState)
+	cm.Data["state.json"] = current
+	ok(t, live.Update(ctx, cm))
+	got, err := old.Load(ctx)
+	ok(t, err)
+	onlyHold(t, got, h)
+	_, err = old.Reserve(ctx, got, hold("late", "a", "a-uid", 500), capCPU(2000), capCPU(2000))
+	isError(t, err, ledger.ErrConflict)
+	onlyHold(t, epoch(t, ctx, fresh, "third"), h)
 }
 
 func fixture(t *testing.T) (context.Context, *ledger.Store, *corev1.ConfigMap) {

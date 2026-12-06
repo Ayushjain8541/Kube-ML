@@ -110,16 +110,27 @@ type State struct {
 
 // wireState binds the persisted payload to its pre-created ConfigMap. A slice
 // keeps structured attempt identities in the JSON, with no string key grammar.
-type wireState struct {
+type wireState[H any] struct {
 	SchemaVersion int       `json:"schemaVersion"`
 	LedgerUID     types.UID `json:"ledgerUID"`
 	Epoch         Epoch     `json:"epoch"`
-	Holds         []Hold    `json:"holds"`
+	Holds         []H       `json:"holds"`
 	Decision      *Decision `json:"decision,omitempty"`
 }
 
+// Shadow Hold.Resources on decode to distinguish an absent/null component
+// from an explicit zero, notably for the GPU count.
+type decodedHold struct {
+	Hold
+	Resources struct {
+		CPUMilli    *int64 `json:"cpuMilli"`
+		MemoryBytes *int64 `json:"memoryBytes"`
+		GPUs        *int64 `json:"gpus"`
+	} `json:"resources"`
+}
+
 func encode(uid types.UID, state State) ([]byte, error) {
-	w := wireState{SchemaVersion: state.SchemaVersion, LedgerUID: uid, Epoch: state.Epoch,
+	w := wireState[Hold]{SchemaVersion: state.SchemaVersion, LedgerUID: uid, Epoch: state.Epoch,
 		Holds: make([]Hold, 0, len(state.Holds)), Decision: state.Decision}
 	for _, h := range state.Holds {
 		w.Holds = append(w.Holds, h)
@@ -138,12 +149,9 @@ func encode(uid types.UID, state State) ([]byte, error) {
 	return data, nil
 }
 
-func decode(uid types.UID, data string) (State, error) {
-	if len(data) == 0 || len(data) > maxStateBytes {
-		return State{}, invalid("missing or oversized state.json")
-	}
-	var w wireState
-	issues, err := strictjson.UnmarshalStrict([]byte(data), &w)
+func decode(uid types.UID, data []byte) (State, error) {
+	var w wireState[decodedHold]
+	issues, err := strictjson.UnmarshalStrict(data, &w)
 	if err != nil || len(issues) != 0 {
 		return State{}, invalid("decode: %v", errors.Join(append(issues, err)...))
 	}
@@ -151,7 +159,12 @@ func decode(uid types.UID, data string) (State, error) {
 		return State{}, invalid("missing holds or mismatched ConfigMap UID")
 	}
 	s := State{SchemaVersion: w.SchemaVersion, Epoch: w.Epoch, Holds: make(map[AttemptKey]Hold, len(w.Holds)), Decision: w.Decision}
-	for _, h := range w.Holds {
+	for _, entry := range w.Holds {
+		h, r := entry.Hold, entry.Resources
+		if r.CPUMilli == nil || r.MemoryBytes == nil || r.GPUs == nil {
+			return State{}, invalid("missing or null resource component for attempt %+v", h.Key)
+		}
+		h.Resources = api.Resources{CPUMilli: *r.CPUMilli, MemoryBytes: *r.MemoryBytes, GPUs: *r.GPUs}
 		if _, found := s.Holds[h.Key]; found {
 			return State{}, invalid("duplicate attempt %+v", h.Key)
 		}
