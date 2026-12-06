@@ -26,9 +26,10 @@ type TrainingQueueSpec struct {
 	Policy Policy `json:"policy,omitempty"`
 	// +kubebuilder:default=false
 	Backfill bool `json:"backfill,omitempty"`
-	// +kubebuilder:validation:Minimum=1
+	// Zero disables priority aging.
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=86400
-	// +kubebuilder:default=60
+	// +kubebuilder:default=0
 	AgingIntervalSeconds int32 `json:"agingIntervalSeconds,omitempty"`
 	// Zero disables priority aging.
 	// +kubebuilder:validation:Minimum=0
@@ -37,19 +38,21 @@ type TrainingQueueSpec struct {
 	AgingMaxBoost int32 `json:"agingMaxBoost,omitempty"`
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=86400
-	// +kubebuilder:default=0
-	MinRunSeconds int32 `json:"minRunSeconds,omitempty"`
+	// +optional
+	// +kubebuilder:default=30
+	MinRunSeconds int32 `json:"minRunSeconds"`
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=86400
-	// +kubebuilder:default=0
-	CooldownSeconds int32 `json:"cooldownSeconds,omitempty"`
+	// +optional
+	// +kubebuilder:default=60
+	CooldownSeconds int32 `json:"cooldownSeconds"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=86400
-	// +kubebuilder:default=30
+	// +kubebuilder:default=15
 	TelemetryMaxAgeSeconds int32 `json:"telemetryMaxAgeSeconds,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=86400
-	// +kubebuilder:default=30
+	// +kubebuilder:default=5
 	RecoveryAllowanceSeconds int32 `json:"recoveryAllowanceSeconds,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=86400
@@ -57,7 +60,7 @@ type TrainingQueueSpec struct {
 	PlacementTimeoutSeconds int32 `json:"placementTimeoutSeconds,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=86400
-	// +kubebuilder:default=300
+	// +kubebuilder:default=120
 	StartupTimeoutSeconds int32 `json:"startupTimeoutSeconds,omitempty"`
 	// Zero selects immediate preemption.
 	// +kubebuilder:validation:Minimum=0
@@ -72,7 +75,7 @@ type TrainingQueueSpec struct {
 	// +kubebuilder:validation:Maximum=1000000
 	// +kubebuilder:default=1
 	GPUWeight int32 `json:"gpuWeight,omitempty"`
-	// +kubebuilder:default=Abort
+	// +kubebuilder:default=UseLastCommitted
 	GraceExpiry GraceExpiry `json:"graceExpiry,omitempty"`
 }
 

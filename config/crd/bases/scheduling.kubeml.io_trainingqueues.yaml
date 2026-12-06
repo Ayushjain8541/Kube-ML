@@ -53,10 +53,11 @@ spec:
           spec:
             properties:
               agingIntervalSeconds:
-                default: 60
+                default: 0
+                description: Zero disables priority aging.
                 format: int32
                 maximum: 86400
-                minimum: 1
+                minimum: 0
                 type: integer
               agingMaxBoost:
                 default: 0
@@ -98,7 +99,7 @@ spec:
                 - message: CPU and memory budgets must be positive
                   rule: self.cpuMilli > 0 && self.memoryBytes > 0
               cooldownSeconds:
-                default: 0
+                default: 60
                 format: int32
                 maximum: 86400
                 minimum: 0
@@ -116,7 +117,7 @@ spec:
                 minimum: 1
                 type: integer
               graceExpiry:
-                default: Abort
+                default: UseLastCommitted
                 enum:
                 - Abort
                 - UseLastCommitted
@@ -129,7 +130,7 @@ spec:
                 minimum: 0
                 type: integer
               minRunSeconds:
-                default: 0
+                default: 30
                 format: int32
                 maximum: 86400
                 minimum: 0
@@ -148,19 +149,19 @@ spec:
                 - CheckpointAware
                 type: string
               recoveryAllowanceSeconds:
-                default: 30
+                default: 5
                 format: int32
                 maximum: 86400
                 minimum: 1
                 type: integer
               startupTimeoutSeconds:
-                default: 300
+                default: 120
                 format: int32
                 maximum: 86400
                 minimum: 1
                 type: integer
               telemetryMaxAgeSeconds:
-                default: 30
+                default: 15
                 format: int32
                 maximum: 86400
                 minimum: 1

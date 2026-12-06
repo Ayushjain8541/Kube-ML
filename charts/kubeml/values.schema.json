@@ -1,5 +1,16 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "labelKey": {
+      "type": "string",
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+      "not": {"pattern": "^[^/]{254,}/"}
+    },
+    "labelValue": {
+      "type": "string",
+      "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
+    }
+  },
   "type": "object",
   "required": ["replicaCount", "image", "pool"],
   "properties": {
@@ -31,8 +42,8 @@
         "nodeSelector": {
           "type": "object",
           "minProperties": 1,
-          "propertyNames": {"minLength": 1},
-          "additionalProperties": {"type": "string"}
+          "propertyNames": {"$ref": "#/definitions/labelKey"},
+          "additionalProperties": {"$ref": "#/definitions/labelValue"}
         },
         "tolerations": {
           "type": "array",
@@ -40,12 +51,26 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "key": {"type": "string"},
-              "operator": {"enum": ["Equal", "Exists"]},
-              "value": {"type": "string"},
-              "effect": {"enum": ["NoSchedule", "PreferNoSchedule", "NoExecute"]},
+              "key": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/labelKey"}]},
+              "operator": {"enum": ["", "Equal", "Exists"]},
+              "value": {"$ref": "#/definitions/labelValue"},
+              "effect": {"enum": ["", "NoSchedule", "PreferNoSchedule", "NoExecute"]},
               "tolerationSeconds": {"type": "integer", "minimum": 0}
-            }
+            },
+            "allOf": [
+              {
+                "if": {"required": ["key"], "properties": {"key": {"minLength": 1}}},
+                "else": {"required": ["operator"], "properties": {"operator": {"const": "Exists"}}}
+              },
+              {
+                "if": {"required": ["operator"], "properties": {"operator": {"const": "Exists"}}},
+                "then": {"properties": {"value": {"const": ""}}}
+              },
+              {
+                "if": {"required": ["tolerationSeconds"]},
+                "then": {"required": ["effect"], "properties": {"effect": {"const": "NoExecute"}}}
+              }
+            ]
           }
         }
       }

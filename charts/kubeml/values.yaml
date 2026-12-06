@@ -9,7 +9,6 @@ pool:
     cpuMilli: 4000
     memoryBytes: 8589934592
     gpus: 0
-  # Label only nodes dedicated to this scheduler, or replace this selector.
-  nodeSelector:
-    scheduling.kubeml.io/pool: training
+  # Set pool.nodeSelector to labels identifying only the dedicated nodes.
+  nodeSelector: {}
   tolerations: []

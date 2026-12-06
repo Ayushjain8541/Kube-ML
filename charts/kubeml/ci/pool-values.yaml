@@ -1,0 +1,8 @@
+pool:
+  nodeSelector:
+    example.com/accelerator-pool: training-a
+  tolerations:
+    - key: example.com/dedicated
+      operator: Equal
+      value: training
+      effect: NoSchedule

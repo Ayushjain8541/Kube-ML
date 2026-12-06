@@ -36,6 +36,9 @@ const (
 )
 
 // +kubebuilder:validation:XValidation:rule="isQuantity(string(self.size)) && quantity(string(self.size)).isGreaterThan(quantity('0'))",message="checkpoint size must be a positive Kubernetes quantity"
+// +kubebuilder:validation:XValidation:rule="quantity(string(self.size)).compareTo(quantity(string(oldSelf.size))) == 0",message="checkpoint size is immutable"
+// +kubebuilder:validation:XValidation:rule="(has(self.storageClassName) ? self.storageClassName : '') == (has(oldSelf.storageClassName) ? oldSelf.storageClassName : '')",message="checkpoint storage class is immutable"
+// +kubebuilder:validation:XValidation:rule="self.retainVersions == oldSelf.retainVersions && self.allowOlderFallback == oldSelf.allowOlderFallback && self.pvcOnDelete == oldSelf.pvcOnDelete",message="checkpoint retention, fallback and deletion settings are immutable"
 type CheckpointSpec struct {
 	// Empty selects the cluster's default StorageClass.
 	// +kubebuilder:validation:MaxLength=253
@@ -54,7 +57,7 @@ type CheckpointSpec struct {
 }
 
 // TrainingJobSpec defines a job; only DesiredState can change after creation.
-// +kubebuilder:validation:XValidation:rule="has(self.args) == has(oldSelf.args) && (!has(self.args) || self.args == oldSelf.args)",message="args are immutable"
+// +kubebuilder:validation:XValidation:rule="(has(self.args) ? self.args : []) == (has(oldSelf.args) ? oldSelf.args : [])",message="args are immutable"
 // +kubebuilder:validation:XValidation:rule="oldSelf.desiredState != 'Cancel' || self.desiredState == 'Cancel'",message="Cancel is terminal"
 type TrainingJobSpec struct {
 	// +kubebuilder:validation:MinLength=1
@@ -84,18 +87,19 @@ type TrainingJobSpec struct {
 	Priority int32 `json:"priority,omitempty"`
 	// +kubebuilder:default=Run
 	DesiredState DesiredState `json:"desiredState,omitempty"`
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="checkpoint settings are immutable"
 	Checkpoint CheckpointSpec `json:"checkpoint"`
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
-	// +kubebuilder:default=0
+	// +optional
+	// +kubebuilder:default=2
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="maxCrashRetries is immutable"
-	MaxCrashRetries int32 `json:"maxCrashRetries,omitempty"`
+	MaxCrashRetries int32 `json:"maxCrashRetries"`
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
-	// +kubebuilder:default=0
+	// +optional
+	// +kubebuilder:default=2
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="maxPlacementRetries is immutable"
-	MaxPlacementRetries int32 `json:"maxPlacementRetries,omitempty"`
+	MaxPlacementRetries int32 `json:"maxPlacementRetries"`
 }
 
 // +kubebuilder:validation:Enum=Queued;Admitted;Running;Preempting;Suspended;Succeeded;Failed;Cancelled

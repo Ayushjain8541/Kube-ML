@@ -5,11 +5,16 @@ import (
 	"testing"
 	"time"
 
+	api "kubeml.dev/scheduler/api/v1alpha1"
+
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
@@ -54,6 +59,16 @@ func TestAPIServerValidation(t *testing.T) {
 		assertField(t, createdQueue, int64(1), "spec", "cpuWeight")
 		assertField(t, createdQueue, int64(1), "spec", "gpuWeight")
 		assertField(t, createdQueue, int64(120), "spec", "placementTimeoutSeconds")
+		assertField(t, createdQueue, false, "spec", "backfill")
+		assertField(t, createdQueue, int64(0), "spec", "agingIntervalSeconds")
+		assertField(t, createdQueue, int64(0), "spec", "agingMaxBoost")
+		assertField(t, createdQueue, int64(30), "spec", "minRunSeconds")
+		assertField(t, createdQueue, int64(60), "spec", "cooldownSeconds")
+		assertField(t, createdQueue, int64(15), "spec", "telemetryMaxAgeSeconds")
+		assertField(t, createdQueue, int64(5), "spec", "recoveryAllowanceSeconds")
+		assertField(t, createdQueue, int64(120), "spec", "startupTimeoutSeconds")
+		assertField(t, createdQueue, int64(0), "spec", "graceSeconds")
+		assertField(t, createdQueue, "UseLastCommitted", "spec", "graceExpiry")
 		assertField(t, createdQueue, int64(0), "spec", "budget", "gpus")
 
 		createdJob, err := jobClient.Create(ctx, job("cpu-job"), metav1.CreateOptions{})
@@ -61,12 +76,22 @@ func TestAPIServerValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertField(t, createdJob, "Run", "spec", "desiredState")
-		assertField(t, createdJob, int64(0), "spec", "maxCrashRetries")
-		assertField(t, createdJob, int64(0), "spec", "maxPlacementRetries")
+		assertField(t, createdJob, int64(0), "spec", "priority")
+		assertField(t, createdJob, int64(2), "spec", "maxCrashRetries")
+		assertField(t, createdJob, int64(2), "spec", "maxPlacementRetries")
 		assertField(t, createdJob, int64(2), "spec", "checkpoint", "retainVersions")
 		assertField(t, createdJob, false, "spec", "checkpoint", "allowOlderFallback")
 		assertField(t, createdJob, "Delete", "spec", "checkpoint", "pvcOnDelete")
 		assertField(t, createdJob, int64(0), "spec", "resources", "gpus")
+	})
+	t.Run("queue accepts explicit zero aging interval", func(t *testing.T) {
+		disabled := queue("aging-disabled")
+		setField(t, disabled, int64(0), "spec", "agingIntervalSeconds")
+		created, err := queueClient.Create(ctx, disabled, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertField(t, created, int64(0), "spec", "agingIntervalSeconds")
 	})
 
 	for _, tc := range []struct {
@@ -92,6 +117,17 @@ func TestAPIServerValidation(t *testing.T) {
 		_, err := queueClient.Create(ctx, invalid, metav1.CreateOptions{})
 		requireInvalid(t, err)
 	})
+	for _, weight := range []struct{ name, field string }{
+		{"zero-cpu-weight", "cpuWeight"},
+		{"zero-gpu-weight", "gpuWeight"},
+	} {
+		t.Run(weight.name, func(t *testing.T) {
+			invalid := queue(weight.name)
+			setField(t, invalid, int64(0), "spec", weight.field)
+			_, err := queueClient.Create(ctx, invalid, metav1.CreateOptions{})
+			requireInvalid(t, err)
+		})
+	}
 	t.Run("queue rejects zero placement timeout", func(t *testing.T) {
 		invalid := queue("invalid-timeout")
 		setField(t, invalid, int64(0), "spec", "placementTimeoutSeconds")
@@ -129,6 +165,72 @@ func TestAPIServerValidation(t *testing.T) {
 		unstructured.RemoveNestedField(created.Object, "spec", "args")
 		_, err = jobClient.Update(ctx, created, metav1.UpdateOptions{})
 		requireInvalid(t, err)
+	})
+	t.Run("typed lifecycle updates preserve equivalent checkpoint and args", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		if err := api.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		typed, err := crclient.New(cfg, crclient.Options{Scheme: scheme})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			size any
+		}{
+			{"integer-quantity", int64(1024)},
+			{"equivalent-quantity-string", "1024Mi"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := job(tc.name)
+				setField(t, raw, tc.size, "spec", "checkpoint", "size")
+				setField(t, raw, "", "spec", "checkpoint", "storageClassName")
+				setField(t, raw, []any{}, "spec", "args")
+				if _, err := jobClient.Create(ctx, raw, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				var obj api.TrainingJob
+				if err := typed.Get(ctx, crclient.ObjectKey{Namespace: "default", Name: tc.name}, &obj); err != nil {
+					t.Fatal(err)
+				}
+				obj.Spec.DesiredState = api.DesiredStateSuspend
+				if err := typed.Update(ctx, &obj); err != nil {
+					t.Fatalf("typed suspend with an equivalent checkpoint: %v", err)
+				}
+				if obj.Spec.DesiredState != api.DesiredStateSuspend {
+					t.Fatalf("stored state = %q, want Suspend", obj.Spec.DesiredState)
+				}
+				for _, change := range []func(*api.CheckpointSpec){
+					func(c *api.CheckpointSpec) { c.Size = resource.MustParse("2Gi") },
+					func(c *api.CheckpointSpec) { c.StorageClassName = "another-class" },
+					func(c *api.CheckpointSpec) { c.RetainVersions++ },
+					func(c *api.CheckpointSpec) { c.AllowOlderFallback = true },
+					func(c *api.CheckpointSpec) { c.PVCOnDelete = "Retain" },
+				} {
+					mutated := obj.DeepCopy()
+					change(&mutated.Spec.Checkpoint)
+					requireInvalid(t, typed.Update(ctx, mutated))
+				}
+				withArgs := obj.DeepCopy()
+				withArgs.Spec.Args = []string{"new-arg"}
+				requireInvalid(t, typed.Update(ctx, withArgs))
+
+				noRetries := api.TrainingJob{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: tc.name + "-no-retries"},
+					Spec:       obj.Spec,
+				}
+				noRetries.Spec.MaxCrashRetries = 0
+				noRetries.Spec.MaxPlacementRetries = 0
+				if err := typed.Create(ctx, &noRetries); err != nil {
+					t.Fatal(err)
+				}
+				if noRetries.Spec.MaxCrashRetries != 0 || noRetries.Spec.MaxPlacementRetries != 0 {
+					t.Errorf("typed explicit zero retries were defaulted: crash=%d, placement=%d",
+						noRetries.Spec.MaxCrashRetries, noRetries.Spec.MaxPlacementRetries)
+				}
+			})
+		}
 	})
 	t.Run("cancel is terminal", func(t *testing.T) {
 		created, err := jobClient.Create(ctx, job("cancel-terminal"), metav1.CreateOptions{})

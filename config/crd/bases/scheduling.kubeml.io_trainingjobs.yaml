@@ -95,10 +95,19 @@ spec:
                 - size
                 type: object
                 x-kubernetes-validations:
-                - message: checkpoint settings are immutable
-                  rule: self == oldSelf
                 - message: checkpoint size must be a positive Kubernetes quantity
                   rule: isQuantity(string(self.size)) && quantity(string(self.size)).isGreaterThan(quantity('0'))
+                - message: checkpoint size is immutable
+                  rule: quantity(string(self.size)).compareTo(quantity(string(oldSelf.size)))
+                    == 0
+                - message: checkpoint storage class is immutable
+                  rule: '(has(self.storageClassName) ? self.storageClassName : '''')
+                    == (has(oldSelf.storageClassName) ? oldSelf.storageClassName :
+                    '''')'
+                - message: checkpoint retention, fallback and deletion settings are
+                    immutable
+                  rule: self.retainVersions == oldSelf.retainVersions && self.allowOlderFallback
+                    == oldSelf.allowOlderFallback && self.pvcOnDelete == oldSelf.pvcOnDelete
               command:
                 items:
                   maxLength: 4096
@@ -127,7 +136,7 @@ spec:
                 - message: image is immutable
                   rule: self == oldSelf
               maxCrashRetries:
-                default: 0
+                default: 2
                 format: int32
                 maximum: 100
                 minimum: 0
@@ -136,7 +145,7 @@ spec:
                 - message: maxCrashRetries is immutable
                   rule: self == oldSelf
               maxPlacementRetries:
-                default: 0
+                default: 2
                 format: int32
                 maximum: 100
                 minimum: 0
@@ -199,8 +208,8 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: args are immutable
-              rule: has(self.args) == has(oldSelf.args) && (!has(self.args) || self.args
-                == oldSelf.args)
+              rule: '(has(self.args) ? self.args : []) == (has(oldSelf.args) ? oldSelf.args
+                : [])'
             - message: Cancel is terminal
               rule: oldSelf.desiredState != 'Cancel' || self.desiredState == 'Cancel'
           status:
