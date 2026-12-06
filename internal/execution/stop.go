@@ -114,7 +114,7 @@ func (a *Attempts) Stop(ctx context.Context, key ledger.AttemptKey) (StopResult,
 		return StopResult{}, err
 	}
 	if h.Stop.Kind == "" {
-		kind, err := a.stopProof(ctx, h, pods)
+		kind, err := a.stopProof(ctx, h, job, pods)
 		if err != nil {
 			return StopResult{}, err
 		}
@@ -351,7 +351,7 @@ func (a *Attempts) delete(ctx context.Context, obj client.Object, options ...cli
 	return err
 }
 
-func (a *Attempts) stopProof(ctx context.Context, h ledger.Hold, pods []*corev1.Pod) (ledger.StopKind, error) {
+func (a *Attempts) stopProof(ctx context.Context, h ledger.Hold, job *batchv1.Job, pods []*corev1.Pod) (ledger.StopKind, error) {
 	if h.PermittedAt.IsZero() {
 		return ledger.StopNeverPermitted, nil
 	}
@@ -365,7 +365,7 @@ func (a *Attempts) stopProof(ctx context.Context, h ledger.Hold, pods []*corev1.
 			if init := termination(pod.Status.InitContainerStatuses, gateName); pod.Status.Phase == corev1.PodFailed && init != nil && init.ExitCode != 0 {
 				return ledger.StopPodTerminal, nil
 			}
-			if hasStartupTeardown(pod) {
+			if hasStartupTeardown(pod, job) {
 				var node corev1.Node
 				found, err := a.get(ctx, client.ObjectKey{Name: h.Node.Name}, &node)
 				if err != nil {
@@ -399,20 +399,25 @@ func (a *Attempts) stopProof(ctx context.Context, h ledger.Hold, pods []*corev1.
 }
 
 // Kubernetes v1.34's kubelet SyncTerminatedPod calls status.Manager.TerminatePod
-// only after runtime teardown and volume unmount. For an initialized Pod whose
-// worker never started (for example ImagePullBackOff), TerminatePod writes this
-// exact replacement state instead of a normal terminated runtime result.
-func hasStartupTeardown(pod *corev1.Pod) bool {
-	if pod.DeletionTimestamp.IsZero() || !terminalPhase(pod.Status.Phase) || podNodeLost(pod) || !slices.ContainsFunc(pod.Spec.InitContainers, isPermitGate) {
+// only after runtime teardown and volume unmount. TerminatePod substitutes its
+// marker for missing termination states of started init containers and of
+// workers in initialized Pods.
+func hasStartupTeardown(pod *corev1.Pod, job *batchv1.Job) bool {
+	if pod.DeletionTimestamp.IsZero() || !terminalPhase(pod.Status.Phase) || podNodeLost(pod) {
 		return false
+	}
+	if hasKubeletTeardownMarker(pod.Status.InitContainerStatuses, gateName) && hasJobPinnedGate(pod, job) {
+		return true
 	}
 	gate := termination(pod.Status.InitContainerStatuses, gateName)
-	if gate == nil || gate.ExitCode != 0 {
-		return false
-	}
-	return slices.ContainsFunc(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool {
+	return gate != nil && gate.ExitCode == 0 && slices.ContainsFunc(pod.Spec.InitContainers, isPermitGate) &&
+		hasKubeletTeardownMarker(pod.Status.ContainerStatuses, workerName)
+}
+
+func hasKubeletTeardownMarker(statuses []corev1.ContainerStatus, name string) bool {
+	return slices.ContainsFunc(statuses, func(s corev1.ContainerStatus) bool {
 		t := s.State.Terminated
-		return s.Name == workerName && t != nil && t.Reason == "ContainerStatusUnknown" && t.ExitCode == 137 &&
+		return s.Name == name && t != nil && t.Reason == "ContainerStatusUnknown" && t.ExitCode == 137 &&
 			t.Message == "The container could not be located when the pod was terminated" &&
 			t.ContainerID == "" && t.StartedAt.IsZero() && t.FinishedAt.IsZero() && t.Signal == 0
 	})

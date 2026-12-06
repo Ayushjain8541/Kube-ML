@@ -296,6 +296,62 @@ func TestWorkerImageFailureDrainsOnlyWithKubeletTeardown(t *testing.T) {
 	}
 }
 
+func TestInterruptedGateDrainsOnlyWithKubeletTeardown(t *testing.T) {
+	f := newLifecycleFixture(t)
+	pod, _ := f.permitted(t)
+	f.get(t, pod)
+	if pod.Status.InitContainerStatuses[0].State.Running == nil || f.hold(t).PermittedAt.IsZero() {
+		t.Fatal("fixture needs a durable authorization without successful gate exit")
+	}
+	gateImage := pod.Spec.InitContainers[0].Image
+	out, err := f.attempts.Stop(f.ctx, f.key)
+	must(t, err)
+	if out.Stopped || out.Proof.Kind != "" {
+		t.Fatalf("a running gate is not stop proof: %+v", out)
+	}
+	f.get(t, pod)
+	pod.Status.Phase = corev1.PodFailed
+	gate := &pod.Status.InitContainerStatuses[0]
+	gate.State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "ContainerStatusUnknown", ExitCode: 137}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "worker", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}}}
+	must(t, f.live.Status().Update(f.ctx, pod))
+	out, err = f.attempts.Stop(f.ctx, f.key)
+	must(t, err)
+	if out.Stopped || out.Proof.Kind != "" || f.hold(t).Stop.Kind != "" {
+		t.Fatalf("generic unknown init status does not attest kubelet teardown: %+v", out)
+	}
+	pod.Status.InitContainerStatuses[0].State.Terminated.Message = "The container could not be located when the pod was terminated"
+	must(t, f.live.Status().Update(f.ctx, pod))
+	pod.Spec.InitContainers[0].Image = "other:v1"
+	must(t, f.live.Update(f.ctx, pod))
+	out, err = f.attempts.Stop(f.ctx, f.key)
+	must(t, err)
+	if out.Stopped || out.Proof.Kind != "" {
+		t.Fatalf("same-name init not pinned by the Job cannot attest gate teardown: %+v", out)
+	}
+	pod.Spec.InitContainers[0].Image = gateImage
+	must(t, f.live.Update(f.ctx, pod))
+	out, err = f.attempts.Stop(f.ctx, f.key)
+	must(t, err)
+	if out.Stopped || f.hold(t).Stop.Kind != ledger.StopPodTerminal {
+		t.Fatalf("expected durable kubelet gate teardown proof before retirement: %+v", out)
+	}
+	f.get(t, pod)
+	if len(pod.Finalizers) != 0 {
+		t.Fatal("verified gate teardown did not clear the selected Pod finalizer")
+	}
+	// Envtest does not run a kubelet or the foreground garbage collector.
+	must(t, f.live.Delete(f.ctx, pod, client.GracePeriodSeconds(0)))
+	_, err = f.attempts.Stop(f.ctx, f.key)
+	must(t, err)
+	f.finishForeground(t)
+	out, err = f.attempts.Stop(f.ctx, f.key)
+	must(t, err)
+	if !out.Stopped {
+		t.Fatalf("interrupted gate still held after its proven teardown and Job retirement: %+v", out)
+	}
+}
+
 func TestReportFinalizerCannotBlockForegroundRetirement(t *testing.T) {
 	f := newLifecycleFixture(t)
 	must(t, f.lifecycle.Admit(f.ctx, f.job))

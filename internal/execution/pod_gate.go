@@ -347,14 +347,21 @@ func isPermitGate(c corev1.Container) bool {
 		len(c.Args) == 0 && len(c.Command) == 1 && c.Command[0] == "/pod-gate"
 }
 
-func gateRunning(pod *corev1.Pod, job *batchv1.Job) bool {
+func hasJobPinnedGate(pod *corev1.Pod, job *batchv1.Job) bool {
+	if job == nil {
+		return false
+	}
 	// The exact recorded Job pins the gate image for this attempt. A new
 	// controller tenure may configure a different image for future Jobs.
 	inits := job.Spec.Template.Spec.InitContainers
 	i := slices.IndexFunc(inits, isPermitGate)
-	if i < 0 || !slices.ContainsFunc(pod.Spec.InitContainers, func(c corev1.Container) bool {
+	return i >= 0 && slices.ContainsFunc(pod.Spec.InitContainers, func(c corev1.Container) bool {
 		return isPermitGate(c) && c.Image == inits[i].Image
-	}) {
+	})
+}
+
+func gateRunning(pod *corev1.Pod, job *batchv1.Job) bool {
+	if !hasJobPinnedGate(pod, job) {
 		return false
 	}
 	return slices.ContainsFunc(pod.Status.InitContainerStatuses, func(s corev1.ContainerStatus) bool {
