@@ -1,0 +1,16 @@
+{{- /* Helm owns only metadata; live ledger and fencing data must survive upgrades. */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubeml-ledger
+  namespace: {{ .Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubeml-fences
+  namespace: {{ .Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
