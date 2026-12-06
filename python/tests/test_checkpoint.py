@@ -195,3 +195,46 @@ def test_retry_requires_sync_of_existing_job_directory_entry(store, tmp_path, mo
 
     save(store, 1, 1, b"recovered")
     assert (restore(store) / "state.bin").read_bytes() == b"recovered"
+
+
+@pytest.mark.parametrize("operation", ["restore", "fallback", "prune"])
+def test_final_job_directory_barrier_must_complete(store, monkeypatch, operation):
+    save(store, 1, 1, b"old")
+    old = restore(store)
+    job = old.parent.stat()
+    fsync = os.fsync
+
+    def fail_job_barrier(fd):
+        target = os.fstat(fd)
+        if (target.st_dev, target.st_ino) == (job.st_dev, job.st_ino):
+            raise OSError("injected final job directory fsync failure")
+        fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_job_barrier)
+        with pytest.raises(CheckpointWriteError) as failed_publish:
+            save(store, 1, 2, b"unreported snapshot")
+        assert failed_publish.value.exit_code == 43
+        if operation == "prune":
+            with pytest.raises(CheckpointWriteError):
+                store.prune(keep=1)
+        else:
+            with pytest.raises(InvalidCheckpoint) as failed_restore:
+                restore(store, older=operation == "fallback", required=False)
+            assert failed_restore.value.exit_code == 42
+        assert (old / "state.bin").read_bytes() == b"old"
+
+    recovered = restore(store)
+    assert (recovered / "state.bin").read_bytes() == b"unreported snapshot"
+    store.prune(keep=1)
+    assert not old.exists()
+    assert restore(store) == recovered
+
+
+def test_optional_fallback_restore_fails_if_every_candidate_is_corrupt(store):
+    save(store, 1, 1, b"snapshot")
+    bundle = restore(store)
+    (bundle / "state.bin").write_bytes(b"corrupt!")
+    with pytest.raises(InvalidCheckpoint) as error:
+        restore(store, older=True, required=False)
+    assert error.value.exit_code == 42

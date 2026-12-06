@@ -251,12 +251,23 @@ class CheckpointStore:
         except (OSError, ValueError, KeyError, RecursionError) as error:
             raise InvalidCheckpoint(f"invalid checkpoint {version._directory}") from error
 
+    @staticmethod
+    def _durable_versions(directory: int) -> list[Version]:
+        versions = _versions(directory)
+        if versions:
+            # A publisher can stop after rename but before its final fsync.
+            # Complete that barrier before using any candidate from this scan.
+            os.fsync(directory)
+        return versions
+
     def restore_latest(self, *, allow_older: bool, required: bool) -> Path | None:
-        """Pick the highest numeric version, with older fallback only by request."""
+        """Restore the newest valid bundle, or return None for an optional empty store."""
         invalid = None
+        opened = False
         try:
             with self._open() as directory:
-                for version in _versions(directory):
+                opened = True
+                for version in self._durable_versions(directory):
                     try:
                         self._valid(directory, version)
                     except InvalidCheckpoint as error:
@@ -265,11 +276,10 @@ class CheckpointStore:
                         invalid = error
                     else:
                         return self._path / version._directory
-        except FileNotFoundError:
-            pass
         except OSError as error:
-            raise InvalidCheckpoint("cannot read checkpoint store") from error
-        if required:
+            if opened or not isinstance(error, FileNotFoundError):
+                raise InvalidCheckpoint("cannot read or sync checkpoint store") from error
+        if required or invalid is not None:
             raise InvalidCheckpoint("no acceptable checkpoint to restore") from invalid
         return None
 
@@ -282,7 +292,7 @@ class CheckpointStore:
             with self._open() as directory:
                 opened = True
                 remaining = keep
-                for version in _versions(directory):
+                for version in self._durable_versions(directory):
                     if remaining:
                         try:
                             self._valid(directory, version)

@@ -85,6 +85,7 @@ def test_checkpoint_ack_only_after_commit(worker):
         worker.checkpoint(Version(2, 2), 8, 80, fail)
     worker.report(Progress(checkpoint_capable=True, step=8, active_ms=80))
     assert all("ackRequestId" not in report for report in cluster.reports)
+    assert cluster.current["checkpoint"]["sequence"] == 1
 
     worker.checkpoint(Version(2, 2), 8, 80, write)
     worker.poll()  # Seeing the same request again must not invalidate the completed save.
