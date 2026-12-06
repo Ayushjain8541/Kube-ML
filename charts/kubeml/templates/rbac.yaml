@@ -3,6 +3,7 @@ kind: ServiceAccount
 metadata:
   name: kubeml-controller
   namespace: {{ .Release.Namespace | quote }}
+automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -20,6 +21,45 @@ rules:
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch"]
+  - apiGroups: ["scheduling.kubeml.io"]
+    resources: ["trainingjobs"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["scheduling.kubeml.io"]
+    resources: ["trainingjobs/status", "trainingqueues/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: ["scheduling.kubeml.io"]
+    resources: ["trainingqueues"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs/finalizers"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "create"]
+  # Kubernetes RBAC cannot match dynamically generated resource-name prefixes.
+  # The controller needs these verbs to create attempt ConfigMaps and delegate
+  # a strict named subset to workers; it has no bind/escalate permission.
+  # Infrastructure operators write kubeml-fences data["fences.json"] as
+  # {"<exact Node UID>":{"fencedAt":"<UTC RFC3339 timestamp>","evidence":"<confirmed isolation evidence>"}}.
+  # A fence attests the infrastructure can no longer run that Node's workloads.
+  # Node deletion/NotReady, API absence, and force-deleting a Pod are not fences.
+  # Record fencing after the permit was authorized and do not reuse the Node
+  # name for another kubelet until the affected Pod objects have been drained.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -30,6 +70,28 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: kubeml-controller
+subjects:
+  - kind: ServiceAccount
+    name: kubeml-controller
+    namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "kubeml-controller-nodes-%s" .Release.Namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "kubeml-controller-nodes-%s" .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "kubeml-controller-nodes-%s" .Release.Namespace | quote }}
 subjects:
   - kind: ServiceAccount
     name: kubeml-controller

@@ -78,7 +78,9 @@ type Hold struct {
 	ReservedAt  time.Time      `json:"reservedAt"`
 	BoundAt     time.Time      `json:"boundAt,omitzero"`
 	PermittedAt time.Time      `json:"permittedAt,omitzero"`
-	Stop        StopProof      `json:"stop,omitzero"`
+	// DrainStartedAt is standalone stop intent, not termination proof.
+	DrainStartedAt time.Time `json:"drainStartedAt,omitzero"`
+	Stop           StopProof `json:"stop,omitzero"`
 	// RetiredAt attests that the native Job and all its owned pods are gone.
 	RetiredAt      time.Time `json:"retiredAt,omitzero"`
 	RetryNotBefore time.Time `json:"retryNotBefore,omitzero"`
@@ -225,13 +227,14 @@ func validFacts(h Hold) bool {
 		(h.Pod != (ObjectIdentity{}) && (!h.Pod.valid() || h.NativeJob.UID == "")) ||
 		(h.Node != (ObjectIdentity{}) && (!h.Node.valid() || h.Pod.UID == "" || h.BoundAt.IsZero())) ||
 		(!h.BoundAt.IsZero() && (h.Node.UID == "" || h.BoundAt.Before(h.ReservedAt))) ||
-		(!h.PermittedAt.IsZero() && (h.BoundAt.IsZero() || h.PermittedAt.Before(h.BoundAt))) {
+		(!h.PermittedAt.IsZero() && (h.BoundAt.IsZero() || h.PermittedAt.Before(h.BoundAt))) ||
+		(!h.DrainStartedAt.IsZero() && (h.DrainStartedAt.Before(h.ReservedAt) || h.DrainStartedAt.Before(h.BoundAt) || h.DrainStartedAt.Before(h.PermittedAt))) {
 		return false
 	}
 	if h.Stop.Kind == "" {
 		return h.Stop.At.IsZero() && h.RetiredAt.IsZero()
 	}
-	if h.Stop.At.IsZero() || h.Stop.At.Before(h.ReservedAt) || h.Stop.At.Before(h.BoundAt) || h.Stop.At.Before(h.PermittedAt) ||
+	if h.Stop.At.IsZero() || h.Stop.At.Before(h.ReservedAt) || h.Stop.At.Before(h.BoundAt) || h.Stop.At.Before(h.PermittedAt) || h.Stop.At.Before(h.DrainStartedAt) ||
 		(!h.RetiredAt.IsZero() && h.RetiredAt.Before(h.Stop.At)) {
 		return false
 	}

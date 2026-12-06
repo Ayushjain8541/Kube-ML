@@ -163,7 +163,7 @@ func (s *Store) Reserve(ctx context.Context, from Snapshot, h Hold, queueCap, po
 		return Snapshot{}, err
 	}
 	if h.NativeJob.UID != "" || h.Pod != (ObjectIdentity{}) || h.Node != (ObjectIdentity{}) ||
-		!h.BoundAt.IsZero() || !h.PermittedAt.IsZero() || h.Stop != (StopProof{}) || !h.RetiredAt.IsZero() ||
+		!h.BoundAt.IsZero() || !h.PermittedAt.IsZero() || !h.DrainStartedAt.IsZero() || h.Stop != (StopProof{}) || !h.RetiredAt.IsZero() ||
 		!validAttempt(AttemptIdentity{Key: h.Key, JobName: h.JobName}) || !h.Queue.valid() || !validFacts(h) ||
 		h.Resources.CPUMilli <= 0 || h.Resources.MemoryBytes <= 0 || h.Resources.GPUs < 0 {
 		return Snapshot{}, invalid("invalid new reservation for %+v", h.Key)
@@ -206,8 +206,11 @@ func checkTransitions(current, next State) error {
 			(old.Pod.UID != "" && old.Pod != h.Pod) || (old.Node.UID != "" && old.Node != h.Node) ||
 			!unchangedTime(old.BoundAt, h.BoundAt) || !unchangedTime(old.PermittedAt, h.PermittedAt) ||
 			(old.Stop.Kind != "" && (old.Stop.Kind != h.Stop.Kind || !old.Stop.At.Equal(h.Stop.At))) ||
-			!unchangedTime(old.RetiredAt, h.RetiredAt) {
+			!unchangedTime(old.DrainStartedAt, h.DrainStartedAt) || !unchangedTime(old.RetiredAt, h.RetiredAt) {
 			return invalid("attempt %+v rewrites immutable identity or execution facts", key)
+		}
+		if !h.DrainStartedAt.IsZero() && old.PermittedAt.IsZero() && !h.PermittedAt.IsZero() {
+			return invalid("attempt %+v cannot be permitted after or with drain intent", key)
 		}
 		if old.Stop.Kind != "" && (old.NativeJob != h.NativeJob || old.Pod != h.Pod || old.Node != h.Node || !old.PermittedAt.Equal(h.PermittedAt)) {
 			return invalid("attempt %+v cannot extend execution after a verified stop", key)
