@@ -1,11 +1,13 @@
 import random
-from threading import Event
+from datetime import UTC, datetime, timedelta
+from threading import Event, Thread
 
 import pytest
 
 np = pytest.importorskip("numpy")
 torch = pytest.importorskip("torch")
 
+from kubeml import worker as worker_module
 from kubeml.checkpoint import InvalidCheckpoint, Version
 from kubeml.torch_trainer import SeekableSampler, TorchCheckpointAdapter
 
@@ -122,6 +124,69 @@ def test_torch_rejects_incompatible_optimizer_or_scheduler(tmp_path, change):
         fresh.restore(tmp_path)
     assert fresh.global_step == 0 and fresh.optimizer.state == {}
     torch.testing.assert_close(fresh.model.state_dict(), original)
+
+
+@pytest.mark.parametrize("change", ["replace", "expire", "revoke", "timeout"])
+def test_torch_revalidates_ack_after_durable_publish(attempt, monkeypatch, change):
+    deadline = datetime(2030, 1, 1, tzinfo=UTC)
+    now = deadline - timedelta(seconds=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is UTC
+            return now
+
+    monkeypatch.setattr(worker_module, "datetime", Clock, raising=False)
+    publishing, changed = Event(), Event()
+
+    def on_control(control):
+        if changed.is_set():
+            if change == "replace":
+                control["checkpointRequest"]["id"] = "next"
+            elif change == "revoke":
+                control["permitPodUid"] = ""
+            elif change == "timeout":
+                raise TimeoutError("control refresh timed out")
+
+    worker, reports = attempt("ack", request="original", on_control=on_control)
+    trainer, loss, _ = make_trainer()
+    save = trainer.save
+
+    def blocked_save(path):
+        save(path)
+        if trainer.global_step == 1:
+            publishing.set()
+            assert changed.wait(3), "controller did not change state during publication"
+
+    def controller():
+        nonlocal now
+        if publishing.wait(3):
+            if change == "expire":
+                now = deadline
+            changed.set()
+
+    monkeypatch.setattr(trainer, "save", blocked_save)
+    thread = Thread(target=controller)
+    thread.start()
+    try:
+        if change in ("revoke", "timeout"):
+            expected_error = RuntimeError if change == "revoke" else TimeoutError
+            with pytest.raises(expected_error, match="permission|timed out"):
+                trainer.train(loss, max_steps=2, worker=worker, checkpoint_every=1)
+        else:
+            trainer.train(loss, max_steps=2, worker=worker, checkpoint_every=1)
+    finally:
+        thread.join()
+
+    assert reports[0]["checkpoint"]["step"] == reports[0]["checkpoint"]["sequence"] == 1
+    assert "ackRequestId" not in reports[0]
+    if change == "replace":
+        assert (reports[1]["checkpoint"]["sequence"], reports[1]["ackRequestId"]) == (2, "next")
+    elif change == "expire":
+        assert all("ackRequestId" not in report for report in reports)
+    path = worker.store.restore_latest(required=True, allow_older=False)
+    assert path.name == ("1-1" if change in ("revoke", "timeout") else "1-2")
 
 
 def test_torch_entrypoint_smoke(run_example):

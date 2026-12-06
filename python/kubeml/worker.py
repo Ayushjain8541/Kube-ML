@@ -9,6 +9,7 @@ import ssl
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Condition, Thread
 from typing import Protocol
@@ -16,7 +17,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .checkpoint import CheckpointStore, CheckpointWriteError, Manifest, Version
-from .protocol import Control, Progress, _field
+from .protocol import CheckpointRequest, Control, Progress, _field
 
 _PROJECTED_TOKEN = Path("/var/run/kubeml/token/token")
 _PROJECTED_CA = Path("/var/run/kubeml/token/ca.crt")
@@ -147,7 +148,8 @@ class Worker:
         self._report_path = report_path
         self._transport = transport
         self._seq = 0
-        self._request_id: str | None = None
+        self._request: CheckpointRequest | None = None
+        self._request_deadline: datetime | None = None
         self._ack_request_id: str | None = None
         self._checkpoint: Manifest | None = None
         self._write_ms = 0
@@ -190,12 +192,45 @@ class Worker:
         return control
 
     def _accept_control(self, control: Control) -> Control:
-        request = control.checkpoint_request
-        request_id = request.id if request is not None and control.permit_pod_uid == self.pod_uid else None
-        if self._request_id != request_id:
-            self._request_id = request_id
-            self._ack_request_id = None
+        request = control.checkpoint_request if control.permit_pod_uid == self.pod_uid else None
+        if request != self._request:
+            if request is None or self._request is None or request.id != self._request.id:
+                self._ack_request_id = None
+            self._request = request
+            self._request_deadline = datetime.fromisoformat(request.deadline) if request is not None else None
         return control
+
+    @property
+    def checkpoint_request_id(self) -> str | None:
+        """The request in the consumed control snapshot, if still live."""
+        if self._request is not None and datetime.now(UTC) < self._request_deadline:
+            return self._request.id
+        return None
+
+    def _live_ack(self) -> str | None:
+        if self._ack_request_id is not None and self._ack_request_id == self.checkpoint_request_id:
+            return self._ack_request_id
+        return None
+
+    def confirm_checkpoint_ack(self, refresh_control: Callable[[], Control]) -> str | None:
+        """Revalidate the captured acknowledgement after publication, if any.
+
+        ``refresh_control`` must read fresh control for this attempt. A
+        failed refresh clears only the acknowledgement, never the checkpoint.
+        A replacement request needs its own checkpoint.
+        """
+        if self._ack_request_id is None:
+            return None
+        try:
+            control = refresh_control()
+            if control.attempt_id != self.attempt_id:
+                raise ValueError("control ConfigMap belongs to another attempt")
+            self._accept_control(control)
+        except Exception:
+            self._ack_request_id = None
+            raise
+        self._ack_request_id = self._live_ack()
+        return self._ack_request_id
 
     def poll(self) -> Control:
         return self._accept_control(self._read_control())
@@ -224,12 +259,12 @@ class Worker:
         """Commit a bundle and associate it with the request observed before saving."""
         if version.attempt != self.attempt or (self._checkpoint and version <= self._checkpoint.version):
             raise CheckpointWriteError("checkpoint version must advance within the current attempt")
-        request_id = self._request_id
+        request_id = self.checkpoint_request_id
         start = time.perf_counter_ns()
         manifest = self.store.publish(version, step, active_ms, write_payload)
         self._write_ms = (time.perf_counter_ns() - start) // 1_000_000
         self._checkpoint = manifest
-        self._ack_request_id = request_id if self._request_id == request_id else None
+        self._ack_request_id = request_id if self._request is not None and self._request.id == request_id else None
         return manifest
 
     def report(self, progress: Progress) -> None:
@@ -241,8 +276,6 @@ class Worker:
                 "attempt": checkpoint.version.attempt, "sequence": checkpoint.version.sequence,
                 "step": checkpoint.step, "activeMillis": checkpoint.active_ms, "writeMillis": self._write_ms,
             }
-            if self._ack_request_id is not None:
-                report["ackRequestId"] = self._ack_request_id
 
         for retry in range(5):
             config_map = self._transport("GET", self._report_path)
@@ -257,6 +290,11 @@ class Worker:
             resource_version = _field(config_map.get("metadata") or {}, "resourceVersion", str)
             if not resource_version:
                 raise ValueError("report ConfigMap is missing metadata.resourceVersion")
+            ack = self._live_ack()
+            if ack is None:
+                report.pop("ackRequestId", None)
+            else:
+                report["ackRequestId"] = ack
             patch = {
                 "metadata": {"resourceVersion": resource_version},
                 "data": {"report.json": json.dumps(report, separators=(",", ":"))},

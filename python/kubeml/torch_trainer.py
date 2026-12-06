@@ -76,8 +76,7 @@ class _Attempt:
 
     def check_control(self, *, refresh: bool = False) -> Control:
         self.control = self._consume_control(refresh=refresh)
-        request = self.control.checkpoint_request
-        self._request = request.id if request is not None else None
+        self._request = self.worker.checkpoint_request_id
         if self._request != self._acked:
             self._acked = None
         return self.control
@@ -112,7 +111,13 @@ class _Attempt:
         self.worker.checkpoint(version, step, self._active_ns // 1_000_000, write_payload)
         self._sequence = version.sequence
         self._last_step = step
-        self._acked = self._request
+        try:
+            self._acked = self.worker.confirm_checkpoint_ack(lambda: self.check_control(refresh=True))
+        except Exception:
+            # Publication succeeded. Expose the new version without an ack
+            # even if the control observer failed and training must stop.
+            self.report(step, force=True)
+            raise
         self.report(step, force=True)
         self.worker.store.prune(self.control.retain_versions)
 
