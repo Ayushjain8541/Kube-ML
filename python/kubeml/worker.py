@@ -7,14 +7,17 @@ import re
 import signal
 import ssl
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from threading import Condition, Thread
 from typing import Protocol
 from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .checkpoint import CheckpointStore, CheckpointWriteError, Manifest, Version
-from .protocol import Control, Progress, _field
+from .protocol import CheckpointRequest, Control, Progress, _field
 
 _PROJECTED_TOKEN = Path("/var/run/kubeml/token/token")
 _PROJECTED_CA = Path("/var/run/kubeml/token/ca.crt")
@@ -68,11 +71,65 @@ def _document(config_map: dict, key: str, *, optional: bool = False) -> dict | N
     return value
 
 
+class _ControlObserver:
+    """One reader; only the training thread applies its latest snapshot."""
+
+    def __init__(self, read: Callable[[], Control]):
+        self._read = read
+        self._condition = Condition()
+        self._requested = self._served = 0
+        self._snapshot = None
+        self._error = None
+        self._stopped = False
+        self.thread = Thread(target=self._run, name="kubeml-control")
+
+    def _run(self) -> None:
+        deadline = time.monotonic() + 1
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._stopped or self._requested != self._served,
+                                         timeout=max(0, deadline - time.monotonic()))
+                if self._stopped:
+                    return
+                # A refresh requested during this read must get a later GET.
+                generation = self._requested
+            deadline = time.monotonic() + 1
+            try:
+                control = self._read()
+            except Exception as error:
+                with self._condition:
+                    self._error = error
+                    self._condition.notify_all()
+                return
+            with self._condition:
+                self._snapshot = control
+                self._served = generation
+                self._condition.notify_all()
+
+    def get(self, *, refresh: bool) -> Control:
+        with self._condition:
+            if refresh or self._snapshot is None:
+                self._requested += 1
+                generation = self._requested
+                self._condition.notify_all()
+                self._condition.wait_for(lambda: self._error is not None or self._served >= generation)
+            if self._error is not None:
+                raise self._error
+            return self._snapshot
+
+    def close(self) -> None:
+        with self._condition:
+            self._stopped = True
+            self._condition.notify_all()
+        self.thread.join()
+
+
 class Worker:
     """Single trainer's control and report session for one pod attempt.
 
-    Call ``poll`` once per second and perform checkpoint I/O on the trainer
-    thread at a safe boundary. The signal handler only marks termination.
+    Poll once per second, or use ``observe_control`` for long operations.
+    Apply snapshots and perform checkpoint I/O on the trainer thread at a
+    safe boundary. The signal handler only marks termination.
     """
 
     def __init__(
@@ -88,10 +145,12 @@ class Worker:
         self._report_path = report_path
         self._transport = transport
         self._seq = 0
-        self._request_id: str | None = None
+        self._request: CheckpointRequest | None = None
+        self._request_deadline: datetime | None = None
         self._ack_request_id: str | None = None
         self._checkpoint: Manifest | None = None
         self._write_ms = 0
+        self._observer: _ControlObserver | None = None
 
     @classmethod
     def from_env(
@@ -123,17 +182,68 @@ class Worker:
     def _on_sigterm(self, _signum, _frame) -> None:
         self.termination_requested = True
 
-    def poll(self) -> Control:
+    def _read_control(self) -> Control:
         config_map = self._transport("GET", self._control_path)
         control = Control._parse(_document(config_map, "control.json"))
         if control.attempt_id != self.attempt_id:
             raise ValueError("control ConfigMap belongs to another attempt")
-        request = control.checkpoint_request
-        request_id = request.id if request is not None and control.permit_pod_uid == self.pod_uid else None
-        if self._request_id != request_id:
-            self._request_id = request_id
-            self._ack_request_id = None
         return control
+
+    def _read_permitted_control(self) -> Control:
+        control = self._read_control()
+        if control.permit_pod_uid != self.pod_uid:
+            raise RuntimeError("worker pod does not have permission to train")
+        return control
+
+    def _accept_control(self, control: Control) -> Control:
+        request = control.checkpoint_request if control.permit_pod_uid == self.pod_uid else None
+        if request != self._request:
+            self._ack_request_id = None
+            self._request = request
+            self._request_deadline = datetime.fromisoformat(request.deadline) if request is not None else None
+        return control
+
+    @property
+    def checkpoint_request_id(self) -> str | None:
+        """The request in the consumed control snapshot, if still live."""
+        if self._request is not None and datetime.now(UTC) < self._request_deadline:
+            return self._request.id
+        return None
+
+    @property
+    def _checkpoint_pending(self) -> bool:
+        return self._ack_request_id is None and self.checkpoint_request_id is not None
+
+    def _confirm_checkpoint_ack(self) -> str | None:
+        observer = self._observer
+        control = observer.get(refresh=True) if observer is not None else self._read_permitted_control()
+        self._accept_control(control)
+        if self._ack_request_id != self.checkpoint_request_id:
+            self._ack_request_id = None
+        return self._ack_request_id
+
+    def poll(self) -> Control:
+        return self._accept_control(self._read_control())
+
+    @contextmanager
+    def observe_control(self) -> Iterator[Callable[..., Control]]:
+        """Poll in the background; the yielded callable is for the trainer only.
+
+        ``refresh=True`` waits for a new GET. Any read failure or observed
+        permit loss stops the observer and is raised to the caller. The
+        transport must allow concurrent control and report requests.
+        """
+        observer = _ControlObserver(self._read_permitted_control)
+        observer.thread.start()
+        self._observer = observer
+        try:
+            def consume(*, refresh: bool = False) -> Control:
+                return self._accept_control(observer.get(refresh=refresh))
+
+            yield consume
+        finally:
+            self._observer = None
+            observer.close()
 
     def checkpoint(
         self, version: Version, step: int, active_ms: int, write_payload: Callable[[Path], None],
@@ -141,16 +251,16 @@ class Worker:
         """Commit a bundle and associate it with the request observed before saving."""
         if version.attempt != self.attempt or (self._checkpoint and version <= self._checkpoint.version):
             raise CheckpointWriteError("checkpoint version must advance within the current attempt")
-        request_id = self._request_id
+        request = self._request if self.checkpoint_request_id is not None else None
         start = time.perf_counter_ns()
         manifest = self.store.publish(version, step, active_ms, write_payload)
         self._write_ms = (time.perf_counter_ns() - start) // 1_000_000
         self._checkpoint = manifest
-        self._ack_request_id = request_id if self._request_id == request_id else None
+        self._ack_request_id = request.id if request is not None and request == self._request else None
         return manifest
 
     def report(self, progress: Progress) -> None:
-        """Update only this attempt's report, retrying resourceVersion conflicts."""
+        """CAS the report, refreshing control before each PATCH that might acknowledge a save."""
         report = progress._document()
         report["attemptId"] = self.attempt_id
         if checkpoint := self._checkpoint:
@@ -158,9 +268,8 @@ class Worker:
                 "attempt": checkpoint.version.attempt, "sequence": checkpoint.version.sequence,
                 "step": checkpoint.step, "activeMillis": checkpoint.active_ms, "writeMillis": self._write_ms,
             }
-            if self._ack_request_id is not None:
-                report["ackRequestId"] = self._ack_request_id
 
+        control_error = None
         for retry in range(5):
             config_map = self._transport("GET", self._report_path)
             current = _document(config_map, "report.json", optional=True)
@@ -174,6 +283,18 @@ class Worker:
             resource_version = _field(config_map.get("metadata") or {}, "resourceVersion", str)
             if not resource_version:
                 raise ValueError("report ConfigMap is missing metadata.resourceVersion")
+            ack = None
+            if self._ack_request_id is not None:
+                try:
+                    ack = self._confirm_checkpoint_ack()
+                except Exception as error:
+                    # Still report the durable checkpoint, even if training must stop.
+                    self._ack_request_id = None
+                    control_error = error
+            if ack is None:
+                report.pop("ackRequestId", None)
+            else:
+                report["ackRequestId"] = ack
             patch = {
                 "metadata": {"resourceVersion": resource_version},
                 "data": {"report.json": json.dumps(report, separators=(",", ":"))},
@@ -186,4 +307,6 @@ class Worker:
                 error.close()
             else:
                 self._seq = seq
+                if control_error is not None:
+                    raise control_error
                 return

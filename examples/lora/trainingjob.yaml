@@ -1,0 +1,20 @@
+apiVersion: scheduling.kubeml.io/v1alpha1
+kind: TrainingJob
+metadata:
+  name: lora-demo
+spec:
+  queueName: checkpoint-aware
+  image: kubeml-lora:1.0.0
+  command: [python, /app/train.py]
+  args: ["--steps", "300", "--seed", "19", "--checkpoint-every", "10", "--step-delay-ms", "100"]
+  resources:
+    cpuMilli: 1000
+    memoryBytes: 2147483648
+    gpus: 0
+  priority: 10
+  desiredState: Run
+  checkpoint:
+    size: 1Gi
+    retainVersions: 2
+    allowOlderFallback: true
+    pvcOnDelete: Delete
