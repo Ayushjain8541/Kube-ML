@@ -37,7 +37,7 @@ jobs:
           [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
           if [[ $PUBLISH == true ]]; then
-            [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME == "v$version" ]]
+            [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME == "v$version" && $GITHUB_REF_PROTECTED == true ]]
             [[ $(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status) =~ ^(ahead|identical)$ ]]
             [[ $(gh run list --workflow ci.yaml --commit "$GITHUB_SHA" --event push --status success --json headSha --jq 'length > 0') == true ]]
             # An unconfigured environment is not an approval barrier.
@@ -106,11 +106,13 @@ jobs:
     needs: [gate, stage]
     if: inputs.publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     environment: release
     permissions:
       contents: read
       packages: write
+    outputs:
+      index_digests: ${{ steps.promote.outputs.index_digests }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -132,7 +134,8 @@ jobs:
             echo "A release already exists for $GITHUB_REF_NAME" >&2
             exit 1
           fi
-      - name: Publish the verified image archives and chart to GHCR
+      - name: Verify public candidates before promoting verified packages
+        id: promote
         env:
           VERSION: ${{ needs.gate.outputs.version }}
           REGISTRY_TOKEN: ${{ github.token }}
@@ -141,25 +144,67 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p "$DOCKER_CONFIG" "$(dirname "$HELM_REGISTRY_CONFIG")"
-          trap 'rm -f "$DOCKER_CONFIG/config.json" "$HELM_REGISTRY_CONFIG"' EXIT
+          scratch=$(mktemp -d)
+          mkdir -p "$DOCKER_CONFIG" "$(dirname "$HELM_REGISTRY_CONFIG")" "$scratch/anonymous" "$scratch/chart"
+          trap 'rm -f "$DOCKER_CONFIG/config.json" "$HELM_REGISTRY_CONFIG"; rm -rf "$scratch"' EXIT
+          printf '{"auths":{"ghcr.io":{}}}\n' > "$scratch/anonymous/config.json"
+          anonymous() {
+            DOCKER_CONFIG="$scratch/anonymous" HELM_REGISTRY_CONFIG="$scratch/anonymous/helm.json" "$@"
+          }
           for arch in amd64 arm64; do
             (cd "staged/staged-$arch"; sha256sum -c SHA256SUMS; [[ $(<SOURCE-REVISION) == "$GITHUB_SHA" ]])
           done
+          cmp staged/staged-amd64/BUILD-BASES staged/staged-arm64/BUILD-BASES
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           printf '%s' "$REGISTRY_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          candidate="$VERSION-rc.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          declare -A refs manifests
           for component in controller pytorch lora; do
             repo=ghcr.io/ayushjain8541/kube-ml-$component
-            parts=()
             for arch in amd64 arm64; do
+              stage_tag="$repo:$candidate-linux-$arch"
               docker load -i "staged/staged-$arch/$component-$VERSION-linux-$arch.oci.tar.gz"
-              digest=$(docker push "$repo:$VERSION-linux-$arch" | tee /dev/stderr | awk '/digest: sha256:/ {print $(NF-2)}')
+              docker tag "$repo:$VERSION-linux-$arch" "$stage_tag"
+              digest=$(docker push "$stage_tag" | tee /dev/stderr | awk '/digest: sha256:/ {print $(NF-2)}')
               [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
-              parts+=("$repo@$digest")
+              ref="$repo@$digest"
+              refs["$component-$arch"]=$ref
+              manifests["$component-$arch"]=$(anonymous docker buildx imagetools inspect --raw "$ref" |
+                jq -er --arg arch "$arch" --arg digest "$digest" '
+                  if has("manifests") then
+                    [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest]
+                    | if length == 1 then .[0] else error("expected one staged platform manifest") end
+                  else $digest end
+                ')
+              anonymous docker pull --platform "linux/$arch" "$ref"
             done
-            docker buildx imagetools create --tag "$repo:$VERSION" "${parts[@]}"
           done
-          helm push "staged/staged-amd64/kubeml-$VERSION.tgz" oci://ghcr.io/ayushjain8541/kube-ml-charts
+          chart_registry=oci://ghcr.io/ayushjain8541/kube-ml-charts
+          chart=staged/staged-amd64/kubeml-$VERSION.tgz
+          tar -xzf "$chart" -C "$scratch/chart"
+          helm package "$scratch/chart/kubeml" --version "$candidate" --destination "$scratch/chart"
+          helm push "$scratch/chart/kubeml-$candidate.tgz" "$chart_registry"
+          anonymous helm pull "$chart_registry/kubeml" --version "$candidate" --destination "$scratch/anonymous"
+          cmp "$scratch/anonymous/kubeml-$candidate.tgz" "$scratch/chart/kubeml-$candidate.tgz"
+
+          # Only now write the final version tags, from the already verified digests.
+          index_digests='{}'
+          for component in controller pytorch lora; do
+            repo=ghcr.io/ayushjain8541/kube-ml-$component
+            docker buildx imagetools create --tag "$repo:$VERSION" \
+              "${refs[$component-amd64]}" "${refs[$component-arm64]}"
+            index=$(anonymous docker buildx imagetools inspect --raw "$repo:$VERSION")
+            jq -e --arg amd64 "${manifests[$component-amd64]}" --arg arm64 "${manifests[$component-arm64]}" '
+                [.manifests[] | select(.platform.os == "linux") | [.platform.architecture, .digest]]
+                | sort == [["amd64", $amd64], ["arm64", $arm64]]
+              ' <<< "$index" >/dev/null
+            index_hash=$(printf '%s' "$index" | sha256sum | cut -d' ' -f1)
+            index_digests=$(jq -ce --arg component "$component" --arg hash "$index_hash" \
+              --arg amd64 "${manifests[$component-amd64]}" --arg arm64 "${manifests[$component-arm64]}" \
+              '.[$component] = {hash:$hash, amd64:$amd64, arm64:$arm64}' <<< "$index_digests")
+          done
+          helm push "$chart" "$chart_registry"
+          printf 'index_digests=%s\n' "$index_digests" >> "$GITHUB_OUTPUT"
 
   publish-release:
     needs: [gate, publish-packages]
@@ -180,18 +225,23 @@ jobs:
       - name: Verify the public images and chart without registry credentials
         env:
           VERSION: ${{ needs.gate.outputs.version }}
+          INDEX_DIGESTS: ${{ needs.publish-packages.outputs.index_digests }}
         run: |
           set -euo pipefail
           scratch=$(mktemp -d)
           trap 'rm -rf "$scratch"' EXIT
           export DOCKER_CONFIG="$scratch/docker" HELM_REGISTRY_CONFIG="$scratch/helm/registry.json"
           mkdir -p "$DOCKER_CONFIG" "$(dirname "$HELM_REGISTRY_CONFIG")"
+          printf '{"auths":{"ghcr.io":{}}}\n' > "$DOCKER_CONFIG/config.json"
           for component in controller pytorch lora; do
-            image=ghcr.io/ayushjain8541/kube-ml-$component:$VERSION
-            docker buildx imagetools inspect --raw "$image" | jq -e '
-              [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]
-            ' >/dev/null
-            docker pull --platform linux/amd64 "$image"
+            repo=ghcr.io/ayushjain8541/kube-ml-$component
+            index=$(docker buildx imagetools inspect --raw "$repo:$VERSION")
+            expected=$(jq -er --arg component "$component" '.[$component].hash' <<< "$INDEX_DIGESTS")
+            [[ $(printf '%s' "$index" | sha256sum | cut -d' ' -f1) == "$expected" ]]
+            for arch in amd64 arm64; do
+              digest=$(jq -er --arg component "$component" --arg arch "$arch" '.[$component][$arch]' <<< "$INDEX_DIGESTS")
+              docker pull --platform "linux/$arch" "$repo@$digest"
+            done
           done
           helm pull oci://ghcr.io/ayushjain8541/kube-ml-charts/kubeml \
             --version "$VERSION" --destination "$scratch"
@@ -210,7 +260,7 @@ jobs:
           [[ $(<SOURCE-REVISION) == "$GITHUB_SHA" ]]
           assets=("kubeml-$VERSION.tar.gz" "kubeml-$VERSION.tgz" "kubeml-$VERSION-py3-none-any.whl"
                   "kubeml-$VERSION-linux-amd64.tar.gz" "kubeml-$VERSION-linux-arm64.tar.gz"
-                  "kubeml-$VERSION-darwin-amd64.tar.gz" "kubeml-$VERSION-darwin-arm64.tar.gz" SOURCE-REVISION)
+                  "kubeml-$VERSION-darwin-amd64.tar.gz" "kubeml-$VERSION-darwin-arm64.tar.gz" SOURCE-REVISION BUILD-BASES)
           sha256sum "${assets[@]}" > RELEASE-SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "KubeML $VERSION" "${assets[@]}" RELEASE-SHA256SUMS

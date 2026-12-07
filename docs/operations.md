@@ -41,7 +41,11 @@ Do not consider the CPU kind suite a substitute for these environment-specific c
 
 From the committed candidate, run `hack/release-check.sh 1.0.0`. Use Go 1.25, Helm 3, Python 3.11 or later with setuptools 78 or later, and native Linux Docker. `RELEASE_COMPONENTS=packages` checks source, chart, wheel and CLI archives without Docker; `images` checks the controller and example image archives on that host's Linux architecture. Staging writes checksummed files to a new output directory and never publishes.
 
-A maintainer can run the GitHub **Release** workflow without selecting `publish`; it stages native `linux/amd64` and `linux/arm64` artifacts with no credential write permissions. Publication instead requires `publish: true` on a protected version tag with a successful `main`-ancestor CI run and fully verified evidence. Configure the `release` environment with an independent reviewer, protect version tags against changes and deletion, and confirm that consumers can pull the project's GHCR images and chart before announcing availability.
+Native image staging uses digest-pinned OCI base indexes and records them in `BUILD-BASES`. These pins match the base indexes resolved for the frozen CPU campaign; staged image digests and the measured runtime image digests are recorded separately.
+
+A maintainer can run the GitHub **Release** workflow without selecting `publish`; it stages native `linux/amd64` and `linux/arm64` artifacts without registry write permission. Publishing requires `publish: true` on a protected version tag with successful CI and fully verified evidence. Configure the `release` environment with an independent reviewer and protect version tags against changes and deletion.
+
+The publish job first uploads uniquely named prerelease references. It checks that both image architectures and the chart are readable without credentials before writing final version tags, then verifies the final artifacts before creating the GitHub release. First-time GHCR packages may be private. If the anonymous check fails, make the intended packages public and rerun; do not announce the release or overwrite an existing published version. Failed attempts can leave prerelease references. Promotion across packages is not an atomic registry operation.
 
 ### Lost node and fencing
 
@@ -55,7 +59,7 @@ Record actual, externally verified isolation, with an auditable evidence referen
 
 ## Storage and retention
 
-Choose a StorageClass and access mode that provide single-writer, same-filesystem POSIX rename and flush semantics with adequate PVC space for retained bundles, the in-flight staging write and logs. `standard` in kind is local-path storage for CPU proof; it is not portable across hosts or a node-loss recovery plan. For movable production attempts, choose compatible storage topology and keep the PVC attached to only the intended writer. Back up durable checkpoints separately if you must survive a volume failure.
+KubeML requests `ReadWriteOnce`. Choose a StorageClass with single-writer, same-filesystem POSIX rename and flush semantics, and enough space for retained bundles, in-flight checkpoint writes, and logs. `standard` in kind is local-path storage for CPU proof; it is not portable across hosts or a node-loss recovery solution. For movable attempts, verify that the storage topology and CSI driver allow the same claim to detach and reattach to an eligible node without overlapping writers. Back up checkpoints separately if they must survive a volume failure.
 
 `checkpoint.retainVersions` prunes older committed versions after a durable write and keeps a usable version when available. `allowOlderFallback` is opt-in and can increase lost work. A required restore still fails (exit 42 / `RestoreFailed`) when no acceptable version exists. A failed durable write is exit 43 / `CheckpointWriteFailed`. Inspect PVC health, checkpoint bytes, worker logs and phase before retrying; an accepted checkpoint report alone is not evidence that bytes remain restorable. Never patch retry state to make the scheduler ignore a failure.
 

@@ -77,6 +77,10 @@ stage_packages() {
 
 stage_images() {
     local endpoint platform arch component image dockerfile archive
+    local -a bases
+    local go_base=golang:1.25.11=docker-image://docker.io/library/golang@sha256:f188e8c16ea47a8b22d2bdcf6d9bcd07b63ea7876c199749c07bf31e0ab33bad
+    local controller_base=gcr.io/distroless/static-debian12:nonroot=docker-image://gcr.io/distroless/static-debian12@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+    local trainer_base=python:3.11-slim=docker-image://docker.io/library/python@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
     if [[ -n ${DOCKER_CONTEXT:-} || -z ${DOCKER_HOST:-} ]]; then
         endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' "${DOCKER_CONTEXT:-$(docker context show)}")
     else
@@ -88,12 +92,19 @@ stage_images() {
     platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
     case $platform in linux/amd64|linux/arm64) ;; *) printf 'Unsupported native OCI platform: %s\n' "$platform" >&2; return 2 ;; esac
     arch=${platform#*/}
+    # The pinned OCI indexes are the bases resolved by the frozen CPU builds.
+    printf '%s\n' "$go_base" "$controller_base" "$trainer_base" > "$out/BUILD-BASES"
     for component in controller pytorch lora; do
-        dockerfile=Dockerfile
-        if [[ $component != controller ]]; then dockerfile=examples/$component/Dockerfile; fi
+        if [[ $component == controller ]]; then
+            dockerfile=Dockerfile
+            bases=(--build-context "$go_base" --build-context "$controller_base")
+        else
+            dockerfile=examples/$component/Dockerfile
+            bases=(--build-context "$trainer_base")
+        fi
         image=$prefix-$component:$version-linux-$arch
         archive=$out/$component-$version-linux-$arch.oci.tar.gz
-        docker build --platform "$platform" -f "$dockerfile" -t "$image" \
+        docker build --platform "$platform" "${bases[@]}" -f "$dockerfile" -t "$image" \
             --label "org.opencontainers.image.version=$version" \
             --label 'org.opencontainers.image.source=https://github.com/Ayushjain8541/Kube-ML' \
             --label "org.opencontainers.image.revision=$revision" .
