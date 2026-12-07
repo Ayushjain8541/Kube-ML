@@ -31,7 +31,7 @@ kubectl_kind() { kubectl --kubeconfig "$config" --context "kind-$name" "$@"; }
 
 daemon_id() {
     local id
-    id=$(docker info --format '{{.ID}}')
+    id=$(docker info --format '{{.ID}}') || return
     [[ -n $id && $id != *[[:space:]]* ]] || {
         echo 'cannot establish local Docker daemon identity' >&2
         return 1
@@ -62,7 +62,31 @@ capture_nodes() {
     }
 }
 
-ownership_record() { printf '%s\n' "$name" "$endpoint" "$daemon" "$nodes"; }
+ownership_record() { printf '%s\n' "$name" "$endpoint" "$daemon" "$marker_name" "$nodes"; }
+
+kind_config() {
+    local role escaped
+    # YAML double-quoted scalar: escape the two syntax characters, and keep
+    # whitespace, # and quotes in the host path instead of YAML structure.
+    escaped=${marker_path//\\/\\\\}
+    escaped=${escaped//\"/\\\"}
+    printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n'
+    for role in control-plane worker worker; do
+        printf -- '- role: %s\n  extraMounts:\n  - hostPath: "%s"\n    containerPath: /run/kubeml-kind-owner\n    readOnly: true\n' "$role" "$escaped"
+    done
+}
+
+verify_boot_mounts() {
+    local id mount
+    local format='{{range .Mounts}}{{if eq .Destination "/run/kubeml-kind-owner"}}{{printf "%s %s %t %s\n" .Type .Destination .RW .Source}}{{end}}{{end}}'
+    for id in "${ids[@]}"; do
+        mount=$(docker inspect --type container --format "$format" "$id") || return
+        if [[ $mount != "bind /run/kubeml-kind-owner false $marker_path" ]]; then
+            echo "refusing to claim $name: node $id lacks this invocation's read-only bind mount" >&2
+            return 1
+        fi
+    done
+}
 
 cleanup_failed_up() {
     local status=$?
@@ -86,18 +110,20 @@ case ${1:-} in
             echo "refusing to adopt existing kind cluster $name" >&2
             exit 1
         fi
+        state_path=$(cd "$state" && pwd -P)
+        # kind's Docker provider passes bind mounts in colon-delimited form.
+        if [[ $state_path == *:* || $state_path == *[[:cntrl:]]* ]]; then
+            echo 'kind state path cannot contain colons or control characters' >&2
+            exit 2
+        fi
+        marker_path=$(mktemp -d "$state_path/owner-mount.XXXXXXXXXX")
+        marker_name=${marker_path##*/}
         trap cleanup_failed_up EXIT
         # kind's own failed-bootstrap deletion resolves nodes by name. Do
         # not authorize that path before we can record an exact node set.
-        kind create cluster --retain --name "$name" --kubeconfig "$config" --image "$node_image" --wait 90s --config=- <<'EOF'
-kind: Cluster
-apiVersion: kind.x-k8s.io/v1alpha4
-nodes:
-- role: control-plane
-- role: worker
-- role: worker
-EOF
+        kind_config | kind create cluster --retain --name "$name" --kubeconfig "$config" --image "$node_image" --wait 90s --config=-
         capture_nodes
+        verify_boot_mounts
         [[ $(daemon_id) == "$daemon" ]] || { echo 'Docker daemon changed during kind creation' >&2; exit 1; }
         ownership_record > "$owner.new"
         mv -- "$owner.new" "$owner"
@@ -114,14 +140,21 @@ EOF
             echo "refusing to delete cluster $name without recorded node ownership" >&2
             exit 1
         }
+        record=$(<"$owner")
+        marker_name=$(printf '%s\n' "$record" | sed -n '4p')
+        if [[ ! $marker_name =~ ^owner-mount\.[[:alnum:]]{10}$ || ! -d $state/$marker_name || -L $state/$marker_name ]]; then
+            echo "refusing to delete $name without its recorded boot marker" >&2
+            exit 1
+        fi
         daemon=$(daemon_id)
         capture_nodes
-        [[ $(<"$owner") == "$(ownership_record)" ]] || {
+        [[ $record == "$(ownership_record)" ]] || {
             echo "refusing to delete $name: Docker endpoint, daemon or node set changed" >&2
             exit 1
         }
         # Use the verified immutable IDs, not names or a second kind lookup.
         docker rm --force --volumes "${ids[@]}"
+        rmdir -- "$state/$marker_name"
         rm -f -- "$config" "$owner"
         rmdir "$state"
         ;;
