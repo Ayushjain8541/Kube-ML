@@ -165,7 +165,7 @@ func (s *Store) Reserve(ctx context.Context, from Snapshot, h Hold, queueCap, po
 	}
 	if h.NativeJob.UID != "" || h.Pod != (ObjectIdentity{}) || h.Node != (ObjectIdentity{}) ||
 		!h.BoundAt.IsZero() || !h.PermittedAt.IsZero() || !h.DrainStartedAt.IsZero() || h.Stop != (StopProof{}) || !h.RetiredAt.IsZero() ||
-		h.Report != (AcceptedReport{}) ||
+		h.Report != (AcceptedReport{}) || h.Outcome != (DrainOutcome{}) || h.Manual != (ManualCheckpoint{}) ||
 		!validAttempt(AttemptIdentity{Key: h.Key, JobName: h.JobName}) || !h.Queue.valid() || !validFacts(h) ||
 		h.Resources.CPUMilli <= 0 || h.Resources.MemoryBytes <= 0 || h.Resources.GPUs < 0 {
 		return Snapshot{}, invalid("invalid new reservation for %+v", h.Key)
@@ -221,6 +221,9 @@ func checkTransitions(current, next State) error {
 			(old.Stop.Kind != "" && (old.Stop.Kind != h.Stop.Kind || !old.Stop.At.Equal(h.Stop.At))) ||
 			!unchangedTime(old.DrainStartedAt, h.DrainStartedAt) || !unchangedTime(old.RetiredAt, h.RetiredAt) {
 			return invalid("attempt %+v rewrites immutable identity or execution facts", key)
+		}
+		if old.Outcome != (DrainOutcome{}) && old.Outcome != h.Outcome {
+			return invalid("attempt %+v rewrites a durable retirement outcome", key)
 		}
 		if h.Report != old.Report && !reportAdvances(old.Report, h.Report) {
 			return invalid("attempt %+v rewrites accepted telemetry", key)

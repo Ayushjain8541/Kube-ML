@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"time"
 
 	api "kubeml.dev/scheduler/api/v1alpha1"
@@ -66,6 +67,20 @@ func (l *Lifecycle) admitFrom(ctx context.Context, submitted *api.TrainingJob, p
 		if hold.Key.JobUID == job.UID {
 			h = hold
 			break
+		}
+	}
+	if h.Key.Number == 0 && (!retryEligible(&job, now) || !noUndrainedAttempt(&job)) {
+		return nil
+	}
+	if !slices.Contains(job.Finalizers, TrainingJobFinalizer) {
+		// Deletion cannot forget a reservation even if it races the first
+		// native create. This metadata CAS carries the exact live UID/RV.
+		if _, err := l.snapshot(ctx); err != nil {
+			return err
+		}
+		job.Finalizers = append(job.Finalizers, TrainingJobFinalizer)
+		if err := l.live.Update(ctx, &job); err != nil {
+			return err
 		}
 	}
 	if h.Key.Number == 0 {
@@ -232,6 +247,9 @@ func mirrorAttempt(job *api.TrainingJob, h ledger.Hold) error {
 		job.Status.QueuedMillis = queuedDuration(job, h.ReservedAt).Milliseconds()
 		job.Status.QueuedSince = nil
 		job.Status.ProgressStep = 0
+		if job.Status.Retry != nil {
+			job.Status.Retry.NotBefore = nil
+		}
 		admitted := metav1.NewTime(h.ReservedAt)
 		job.Status.Attempt = &api.JobAttemptStatus{Number: h.Key.Number, AdmittedAt: &admitted}
 	}
@@ -258,8 +276,11 @@ func mirrorReport(job *api.TrainingJob, r ledger.AcceptedReport) {
 }
 
 func runnable(job *api.TrainingJob) bool {
-	return job.DeletionTimestamp.IsZero() && job.Spec.DesiredState == api.DesiredStateRun &&
-		job.Status.Phase != api.PhaseCancelled && job.Status.Phase != api.PhaseSucceeded && job.Status.Phase != api.PhaseFailed
+	return job.DeletionTimestamp.IsZero() && job.Spec.DesiredState == api.DesiredStateRun && !terminalJob(job)
+}
+
+func terminalJob(job *api.TrainingJob) bool {
+	return job.Status.Phase == api.PhaseCancelled || job.Status.Phase == api.PhaseSucceeded || job.Status.Phase == api.PhaseFailed
 }
 
 func objectRef(namespace, version, kind string, object ledger.ObjectIdentity) *corev1.ObjectReference {

@@ -66,6 +66,24 @@ type StopProof struct {
 	At   time.Time `json:"at"`
 }
 
+// DrainOutcome is chosen before any independent stop effect. A later writer
+// can finish the same retirement even after the source Pod/Job is gone.
+type DrainOutcome struct {
+	Phase  api.Phase `json:"phase"`
+	Reason string    `json:"reason"`
+}
+
+// ManualCheckpoint belongs to this held attempt and one Suspend generation.
+// A blocked intent remembers its checkpoint high-water mark without leaving
+// a request published.
+type ManualCheckpoint struct {
+	ID         string    `json:"id"`
+	Generation int64     `json:"generation"`
+	Deadline   time.Time `json:"deadline"`
+	Baseline   int64     `json:"baseline"`
+	Blocked    bool      `json:"blocked,omitempty"`
+}
+
 type Hold struct {
 	Key               AttemptKey     `json:"key"`
 	JobName           string         `json:"jobName"`
@@ -83,10 +101,12 @@ type Hold struct {
 	DrainStartedAt time.Time `json:"drainStartedAt,omitzero"`
 	Stop           StopProof `json:"stop,omitzero"`
 	// RetiredAt attests that the native Job and all its owned pods are gone.
-	RetiredAt      time.Time      `json:"retiredAt,omitzero"`
-	RetryNotBefore time.Time      `json:"retryNotBefore,omitzero"`
-	CooldownUntil  time.Time      `json:"cooldownUntil,omitzero"`
-	Report         AcceptedReport `json:"report,omitzero"`
+	RetiredAt      time.Time        `json:"retiredAt,omitzero"`
+	RetryNotBefore time.Time        `json:"retryNotBefore,omitzero"`
+	CooldownUntil  time.Time        `json:"cooldownUntil,omitzero"`
+	Report         AcceptedReport   `json:"report,omitzero"`
+	Outcome        DrainOutcome     `json:"outcome,omitzero"`
+	Manual         ManualCheckpoint `json:"manual,omitzero"`
 }
 
 // CheckpointVersion is the immutable commit described by the worker report.
@@ -266,7 +286,8 @@ func validate(s State) error {
 			}
 			seen[victim.Key.JobUID] = struct{}{}
 			h, held := s.Holds[victim.Key]
-			if (d.Phase == DecisionGrace && !held) || (held && (h.JobName != victim.JobName || h.Queue != d.Queue || d.Baselines[i] > h.Report.Checkpoint.Sequence)) {
+			if (d.Phase == DecisionGrace && !held) ||
+				(held && (h.JobName != victim.JobName || h.Queue != d.Queue || d.Baselines[i] > h.Report.Checkpoint.Sequence || h.Outcome != (DrainOutcome{}))) {
 				return invalid("decision victim does not match the held attempt %+v", victim.Key)
 			}
 		}
@@ -297,6 +318,21 @@ func validFacts(h Hold) bool {
 		(!h.BoundAt.IsZero() && (h.Node.UID == "" || h.BoundAt.Before(h.ReservedAt))) ||
 		(!h.PermittedAt.IsZero() && (h.BoundAt.IsZero() || h.PermittedAt.Before(h.BoundAt))) ||
 		(!h.DrainStartedAt.IsZero() && (h.DrainStartedAt.Before(h.ReservedAt) || h.DrainStartedAt.Before(h.BoundAt) || h.DrainStartedAt.Before(h.PermittedAt))) {
+		return false
+	}
+	if h.Outcome != (DrainOutcome{}) {
+		switch h.Outcome.Phase {
+		case api.PhaseQueued, api.PhaseSuspended, api.PhaseFailed, api.PhaseSucceeded, api.PhaseCancelled:
+		default:
+			return false
+		}
+		if h.DrainStartedAt.IsZero() || strings.TrimSpace(h.Outcome.Reason) == "" {
+			return false
+		}
+	}
+	if m := h.Manual; m != (ManualCheckpoint{}) &&
+		(h.PermittedAt.IsZero() || !strings.HasPrefix(m.ID, "manual-") || m.ID == "manual-" ||
+			m.Generation < 1 || m.Deadline.IsZero() || m.Baseline < 0 || m.Baseline > h.Report.Checkpoint.Sequence) {
 		return false
 	}
 	if h.Stop.Kind == "" {

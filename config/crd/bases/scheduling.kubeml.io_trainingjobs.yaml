@@ -269,6 +269,10 @@ spec:
                   number:
                     format: int64
                     type: integer
+                  outcomeReason:
+                    description: OutcomeReason records the applied retirement outcome
+                      for this exact attempt.
+                    type: string
                   podRef:
                     description: ObjectReference contains enough information to let
                       you inspect or modify the referred object.
@@ -470,6 +474,21 @@ spec:
               queuedSince:
                 format: date-time
                 type: string
+              retry:
+                description: |-
+                  RetryStatus accounts for retries granted to retired attempts, separately
+                  from voluntary stops. NotBefore gates admission after a failed attempt.
+                properties:
+                  crashRetries:
+                    format: int32
+                    type: integer
+                  notBefore:
+                    format: date-time
+                    type: string
+                  placementRetries:
+                    format: int32
+                    type: integer
+                type: object
             type: object
         required:
         - spec

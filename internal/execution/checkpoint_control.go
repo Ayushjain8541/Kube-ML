@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	api "kubeml.dev/scheduler/api/v1alpha1"
 	"kubeml.dev/scheduler/internal/ledger"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -21,6 +22,8 @@ import (
 // AutomaticRequestPrefix reserves these control request IDs for the
 // namespace scheduler. Manual requests must use a different prefix.
 const AutomaticRequestPrefix = "auto-"
+
+const ManualRequestPrefix = "manual-"
 
 // ReportSample reads the worker-owned report before the controller-owned
 // control. They aren't atomic: a consumer must match both to durable intent.
@@ -58,6 +61,27 @@ func (a *Attempts) ReadAcknowledgementReports(ctx context.Context, d *ledger.Dec
 	for _, v := range d.Victims {
 		uids = append(uids, string(v.Key.JobUID))
 	}
+	items, err := a.checkpointSnapshot(ctx, uids)
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]*corev1.ConfigMap, len(items))
+	for i := range items {
+		cm := &items[i]
+		byName[cm.Name] = cm
+	}
+	out := make(map[ledger.AttemptKey]ReportSample, len(d.Victims))
+	for _, v := range d.Victims {
+		report, ctl := byName[ReportName(v.Key)], byName[ControlName(v.Key)]
+		h := holds[v.Key]
+		if attemptConfigMap(report, h) {
+			out[v.Key] = reportSample(h, report, ctl)
+		}
+	}
+	return out, nil
+}
+
+func (a *Attempts) checkpointSnapshot(ctx context.Context, uids []string) ([]corev1.ConfigMap, error) {
 	filter, err := labels.NewRequirement(JobUIDLabel, selection.In, uids)
 	if err != nil {
 		return nil, err
@@ -71,20 +95,97 @@ func (a *Attempts) ReadAcknowledgementReports(ctx context.Context, d *ledger.Dec
 	if list.ResourceVersion == "" || list.Continue != "" {
 		return nil, fmt.Errorf("checkpoint acknowledgement requires one complete ConfigMap snapshot")
 	}
-	byName := make(map[string]*corev1.ConfigMap, len(list.Items))
-	for i := range list.Items {
-		cm := &list.Items[i]
-		byName[cm.Name] = cm
+	return list.Items, nil
+}
+
+// ReadManualAcknowledgement corroborates the report and its command at the
+// same live API observation boundary.
+func (a *Attempts) ReadManualAcknowledgement(ctx context.Context, expected ledger.Hold) (ReportSample, error) {
+	_, h, err := a.lookup(ctx, expected.Key)
+	if err != nil {
+		return ReportSample{}, err
 	}
-	out := make(map[ledger.AttemptKey]ReportSample, len(d.Victims))
-	for _, v := range d.Victims {
-		report, ctl := byName[ReportName(v.Key)], byName[ControlName(v.Key)]
-		h := holds[v.Key]
-		if attemptConfigMap(report, h) {
-			out[v.Key] = reportSample(h, report, ctl)
+	if h != expected {
+		return ReportSample{}, ledger.ErrConflict
+	}
+	obs, err := a.observeRunning(ctx, h)
+	if err != nil || obs.Reason != ReasonWorkerRunning {
+		return ReportSample{}, err
+	}
+	items, err := a.checkpointSnapshot(ctx, []string{string(h.Key.JobUID)})
+	if err != nil {
+		return ReportSample{}, err
+	}
+	var cm, report *corev1.ConfigMap
+	controlName, reportName := ControlName(h.Key), ReportName(h.Key)
+	for i := range items {
+		switch items[i].Name {
+		case controlName:
+			cm = &items[i]
+		case reportName:
+			report = &items[i]
 		}
 	}
-	return out, nil
+	if !attemptConfigMap(report, h) {
+		return ReportSample{}, nil
+	}
+	return reportSample(h, report, cm), nil
+}
+
+// SyncManualRequest publishes or retracts only manual control. It does not
+// authorize a start: a current Suspend generation is deliberately not Run.
+func (a *Attempts) SyncManualRequest(ctx context.Context, key ledger.AttemptKey, now time.Time) error {
+	_, h, err := a.lookup(ctx, key)
+	if err != nil || h.PermittedAt.IsZero() || !h.DrainStartedAt.IsZero() {
+		return err
+	}
+	cm, err := a.control(ctx, h)
+	if err != nil || cm == nil || !cm.DeletionTimestamp.IsZero() || cm.Annotations[drainMarker] != "" {
+		return err
+	}
+	ctl, err := readControl(cm, key)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	current := ctl.CheckpointRequest
+	if current != nil && !strings.HasPrefix(current.ID, ManualRequestPrefix) || current == nil && h.Manual.ID == "" {
+		return nil // other control namespaces own their own cleanup
+	}
+	var parent api.TrainingJob
+	found, err := a.get(ctx, a.key(h.JobName), &parent)
+	if err != nil {
+		return err
+	}
+	snap, live, err := a.lookup(ctx, key)
+	if err != nil {
+		return err
+	}
+	if live != h {
+		return ledger.ErrConflict
+	}
+	if d := snap.State.Decision; d != nil && d.Phase == ledger.DecisionStop {
+		for _, v := range d.Victims {
+			if v.Key == key {
+				return nil // the automatic STOP owns all effects on this victim
+			}
+		}
+	}
+	m := h.Manual
+	active := m.ID != "" && !m.Blocked && now.Before(m.Deadline) && ctl.PermitPodUID == h.Pod.UID &&
+		found && parent.UID == key.JobUID && parent.DeletionTimestamp.IsZero() && parent.Generation == m.Generation &&
+		parent.Spec.DesiredState == api.DesiredStateSuspend && parent.Status.Phase != api.PhaseCancelled &&
+		parent.Status.Phase != api.PhaseFailed && parent.Status.Phase != api.PhaseSucceeded
+	if active {
+		if current != nil && current.ID == m.ID && current.Deadline.Equal(m.Deadline) && current.Deadline.Location() == time.UTC {
+			return nil
+		}
+		ctl.CheckpointRequest = &CheckpointRequest{ID: m.ID, Deadline: m.Deadline}
+	} else if current != nil {
+		ctl.CheckpointRequest = nil
+	} else {
+		return nil
+	}
+	return a.writeCheckpointControl(ctx, cm, ctl)
 }
 
 func attemptConfigMap(cm *corev1.ConfigMap, h ledger.Hold) bool {

@@ -82,13 +82,24 @@ func (s *Scheduler) reconcile(ctx context.Context) (ctrl.Result, error) {
 		}
 	}
 	now := s.now().UTC()
-	d := snap.State.Decision
-	v, err := s.view(ctx, snap, now, d == nil && previous == nil)
+	v, err := s.subjects(ctx)
 	if err != nil {
 		return ctrl.Result{}, errors.Join(advanceErr, err)
 	}
+	snap, after, lifecycleErr := (DesiredState{scheduler: s}).pass(ctx, snap, v, now)
+	if snap.ResourceVersion == "" {
+		return ctrl.Result{}, errors.Join(advanceErr, lifecycleErr)
+	}
+	if after > 0 {
+		requeue = min(requeue, after)
+	}
+	d := snap.State.Decision
+	v, err = s.viewFrom(ctx, snap, now, d == nil && previous == nil, v)
+	if err != nil {
+		return ctrl.Result{}, errors.Join(advanceErr, lifecycleErr, err)
+	}
 	result := ctrl.Result{RequeueAfter: requeue}
-	problems := errors.Join(advanceErr, s.attempts.SweepOrphans(ctx), s.pruneCheckpointRequests(ctx, snap))
+	problems := errors.Join(advanceErr, lifecycleErr, s.attempts.SweepOrphans(ctx), s.pruneCheckpointRequests(ctx, snap))
 	if d != nil && d.Phase == ledger.DecisionStop && !victimsHeld(d, snap) {
 		return ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, s.completeStop(ctx, snap, v, now))
 	}
@@ -120,6 +131,14 @@ type namespaceView struct {
 }
 
 func (s *Scheduler) view(ctx context.Context, snap ledger.Snapshot, now time.Time, observeRunning bool) (namespaceView, error) {
+	v, err := s.subjects(ctx)
+	if err != nil {
+		return namespaceView{}, err
+	}
+	return s.viewFrom(ctx, snap, now, observeRunning, v)
+}
+
+func (s *Scheduler) subjects(ctx context.Context) (namespaceView, error) {
 	ns := client.InNamespace(s.attempts.Namespace())
 	var jobs api.TrainingJobList
 	var queues api.TrainingQueueList
@@ -129,7 +148,22 @@ func (s *Scheduler) view(ctx context.Context, snap ledger.Snapshot, now time.Tim
 	if err := s.live.List(ctx, &queues, ns); err != nil {
 		return namespaceView{}, err
 	}
-	v := namespaceView{jobs: make(map[types.UID]*api.TrainingJob, len(jobs.Items)), queues: make(map[string]*api.TrainingQueue, len(queues.Items)), reserved: make(map[types.UID]api.Resources)}
+	v := namespaceView{jobs: make(map[types.UID]*api.TrainingJob, len(jobs.Items)), queues: make(map[string]*api.TrainingQueue, len(queues.Items))}
+	for i := range jobs.Items {
+		j := &jobs.Items[i]
+		v.jobs[j.UID] = j
+	}
+	for i := range queues.Items {
+		q := &queues.Items[i]
+		if q.DeletionTimestamp.IsZero() {
+			v.queues[q.Name] = q
+		}
+	}
+	return v, nil
+}
+
+func (s *Scheduler) viewFrom(ctx context.Context, snap ledger.Snapshot, now time.Time, observeRunning bool, v namespaceView) (namespaceView, error) {
+	v.reserved = make(map[types.UID]api.Resources, len(v.queues))
 	held := make(map[types.UID]struct{}, len(snap.State.Holds))
 	var poolUsed api.Resources
 	for key, h := range snap.State.Holds {
@@ -139,17 +173,11 @@ func (s *Scheduler) view(ctx context.Context, snap ledger.Snapshot, now time.Tim
 		v.reserved[h.Queue.UID], _ = accounting.Add(v.reserved[h.Queue.UID], h.Resources)
 	}
 	v.policy.PoolFree = subtract(s.lifecycle.pool, poolUsed)
-	for i := range queues.Items {
-		q := &queues.Items[i]
-		if q.DeletionTimestamp.IsZero() {
-			v.queues[q.Name] = q
-			v.policy.Queues = append(v.policy.Queues, policy.QueueView{UID: q.UID, Spec: q.Spec, Free: subtract(q.Spec.Budget, v.reserved[q.UID])})
-		}
+	for _, q := range v.queues {
+		v.policy.Queues = append(v.policy.Queues, policy.QueueView{UID: q.UID, Spec: q.Spec, Free: subtract(q.Spec.Budget, v.reserved[q.UID])})
 	}
-	for i := range jobs.Items {
-		j := &jobs.Items[i]
-		v.jobs[j.UID] = j
-		if _, hasHold := held[j.UID]; hasHold || !pendingJob(j) {
+	for _, j := range v.jobs {
+		if _, hasHold := held[j.UID]; hasHold || !pendingJob(j) || !retryEligible(j, now) {
 			continue
 		}
 		if q := v.queues[j.Spec.QueueName]; q != nil {
@@ -221,7 +249,7 @@ func queuedDuration(j *api.TrainingJob, now time.Time) time.Duration {
 	var since time.Time
 	if j.Status.QueuedSince != nil {
 		since = j.Status.QueuedSince.Time
-	} else if j.Status.Attempt == nil {
+	} else if j.Status.Attempt == nil && j.Status.Phase != api.PhaseSuspended {
 		since = j.CreationTimestamp.Time
 	}
 	if since.IsZero() || !now.After(since) {

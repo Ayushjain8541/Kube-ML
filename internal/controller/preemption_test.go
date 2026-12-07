@@ -135,8 +135,12 @@ func TestGraceInvalidatedVictimRetractsPublishedRequest(t *testing.T) {
 			f.reconcile(t)
 			f.phase(t, "")
 			_, ctl := f.control(t)
-			if ctl.CheckpointRequest != nil || ctl.PermitPodUID != f.pod.UID || !f.hold(t).DrainStartedAt.IsZero() {
-				t.Fatalf("invalidating %s did not only retract %s: %+v", change, id, ctl)
+			if ctl.PermitPodUID != f.pod.UID || !f.hold(t).DrainStartedAt.IsZero() {
+				t.Fatalf("invalidating %s touched the permit or authorized a drain: %+v", change, ctl)
+			}
+			if change == "suspend" && (ctl.CheckpointRequest == nil || ctl.CheckpointRequest.ID == id) ||
+				change == "queue-deleted" && ctl.CheckpointRequest != nil {
+				t.Fatalf("invalidating %s did not retract automatic request %s: %+v", change, id, ctl)
 			}
 		})
 	}
@@ -188,13 +192,15 @@ func TestRestartRetractsOnlyStaleAutomaticRequest(t *testing.T) {
 			writeTestControl(t, f, newCM, newControl)
 			f.key = key
 			f.restart(t, "takeover")
+			must(t, f.attempts.RemoveStaleAutomaticRequest(f.ctx, f.key))
+			_, afterAutomatic := f.control(t)
+			if oldRequest == "manual" && (afterAutomatic.CheckpointRequest == nil || afterAutomatic.CheckpointRequest.ID != "manual-suspend") {
+				t.Fatalf("automatic helper changed a manual request: %+v", afterAutomatic.CheckpointRequest)
+			}
 			f.reconcile(t)
 			_, got := f.control(t)
-			if oldRequest == "automatic" && got.CheckpointRequest != nil {
-				t.Fatalf("takeover left the aborted request %s published: %+v", id, got.CheckpointRequest)
-			}
-			if oldRequest == "manual" && (got.CheckpointRequest == nil || got.CheckpointRequest.ID != "manual-suspend") {
-				t.Fatalf("automatic cleanup changed a manual request: %+v", got.CheckpointRequest)
+			if got.CheckpointRequest != nil {
+				t.Fatalf("takeover left abandoned request %s (%s) published: %+v", id, oldRequest, got.CheckpointRequest)
 			}
 			f.key = secondKey
 			keptCM, kept := f.control(t)

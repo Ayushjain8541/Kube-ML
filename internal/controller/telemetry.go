@@ -123,12 +123,12 @@ func (s *Scheduler) ingestTelemetry(ctx context.Context, snap ledger.Snapshot) (
 		}
 		next := accepted.Report
 		next.SourceUID, next.SourceVersion = sample.ReportUID, sample.ReportVersion
-		if d := snap.State.Decision; d != nil && d.Phase == ledger.DecisionGrace && ackMatches(d, sample, w, received) {
+		if m := hold.Manual; m.ID != "" && !m.Blocked && ackMatches(m.ID, m.Deadline, sample, w, received) {
+			captureAck(&next, hold.Report, sample, m.ID, m.Baseline)
+		} else if d := snap.State.Decision; d != nil && d.Phase == ledger.DecisionGrace && d.Expiry != "" && ackMatches(d.ID, d.Deadline, sample, w, received) {
 			for i, victim := range d.Victims {
-				if victim.Key == key && w.Checkpoint.Sequence > d.Baselines[i] &&
-					(w.Checkpoint.Sequence > hold.Report.Checkpoint.Sequence ||
-						hold.Report.AckRequestID == d.ID && hold.Report.AckControlUID == sample.ControlUID && hold.Report.AckControlVersion == sample.ControlVersion) {
-					next.AckRequestID, next.AckControlUID, next.AckControlVersion = d.ID, sample.ControlUID, sample.ControlVersion
+				if victim.Key == key {
+					captureAck(&next, hold.Report, sample, d.ID, d.Baselines[i])
 					break
 				}
 			}
@@ -143,10 +143,25 @@ func (s *Scheduler) ingestTelemetry(ctx context.Context, snap ledger.Snapshot) (
 	return snap, nil
 }
 
-func ackMatches(d *ledger.Decision, sample execution.ReportSample, w wireReport, now time.Time) bool {
-	return d.Expiry != "" && now.Before(d.Deadline) && sample.ControlUID != "" && sample.Request != nil &&
-		sample.Request.ID == d.ID && sample.Request.Deadline.Location() == time.UTC && sample.Request.Deadline.Equal(d.Deadline) &&
-		w.AckRequestID == d.ID && w.Checkpoint != nil
+func ackMatches(id string, deadline time.Time, sample execution.ReportSample, w wireReport, now time.Time) bool {
+	return now.Before(deadline) && requestMatches(sample, id, deadline) && w.AckRequestID == id && w.Checkpoint != nil
+}
+
+func requestMatches(sample execution.ReportSample, id string, deadline time.Time) bool {
+	return sample.ControlUID != "" && sample.Request != nil && sample.Request.ID == id &&
+		sample.Request.Deadline.Location() == time.UTC && sample.Request.Deadline.Equal(deadline)
+}
+
+func captureAck(next *ledger.AcceptedReport, old ledger.AcceptedReport, sample execution.ReportSample, id string, baseline int64) {
+	if next.Checkpoint.Sequence > baseline && (next.Checkpoint.Sequence > old.Checkpoint.Sequence ||
+		old.AckRequestID == id && old.AckControlUID == sample.ControlUID && old.AckControlVersion == sample.ControlVersion) {
+		next.AckRequestID, next.AckControlUID, next.AckControlVersion = id, sample.ControlUID, sample.ControlVersion
+	}
+}
+
+func corroboratesAck(sample execution.ReportSample, r ledger.AcceptedReport, id string, deadline time.Time) bool {
+	return sample.ReportUID == r.SourceUID && sample.ReportVersion == r.SourceVersion &&
+		sample.ControlUID == r.AckControlUID && sample.ControlVersion == r.AckControlVersion && requestMatches(sample, id, deadline)
 }
 
 func acceptedAck(d *ledger.Decision, hold ledger.Hold, baseline int64) bool {
@@ -164,9 +179,7 @@ func (s *Scheduler) currentAcks(ctx context.Context, d *ledger.Decision, holds m
 	}
 	for _, victim := range d.Victims {
 		sample, r := samples[victim.Key], holds[victim.Key].Report
-		if sample.ReportUID != r.SourceUID || sample.ReportVersion != r.SourceVersion ||
-			sample.ControlUID != r.AckControlUID || sample.ControlVersion != r.AckControlVersion ||
-			sample.Request == nil || sample.Request.ID != d.ID || sample.Request.Deadline.Location() != time.UTC || !sample.Request.Deadline.Equal(d.Deadline) {
+		if !corroboratesAck(sample, r, d.ID, d.Deadline) {
 			return false, nil
 		}
 	}

@@ -25,17 +25,19 @@ const (
 	FenceConfigMap = "kubeml-fences"
 	FenceDataKey   = "fences.json"
 
-	ReasonJobMissing       = "JobMissing"
-	ReasonPodMissing       = "PodMissing"
-	ReasonPending          = "Pending"
-	ReasonUnschedulable    = "Unschedulable"
-	ReasonStartupPending   = "StartupPending"
-	ReasonNodeLost         = "NodeLost"
-	ReasonWorkerRunning    = "WorkerRunning"
-	ReasonWorkerSucceeded  = "WorkerSucceeded"
-	ReasonWorkerExited     = "WorkerExited"
-	ReasonRestoreFailed    = "RestoreFailed"
-	ReasonCheckpointFailed = "CheckpointWriteFailed"
+	ReasonJobMissing         = "JobMissing"
+	ReasonPodMissing         = "PodMissing"
+	ReasonPending            = "Pending"
+	ReasonUnschedulable      = "Unschedulable"
+	ReasonStartupPending     = "StartupPending"
+	ReasonNodeLost           = "NodeLost"
+	ReasonWorkerRunning      = "WorkerRunning"
+	ReasonWorkerSucceeded    = "WorkerSucceeded"
+	ReasonWorkerExited       = "WorkerExited"
+	ReasonRestoreFailed      = "RestoreFailed"
+	ReasonCheckpointFailed   = "CheckpointWriteFailed"
+	ReasonStartupFailed      = "StartupFailed"
+	ReasonAttemptTerminating = "AttemptTerminating"
 )
 
 type Observation struct {
@@ -275,14 +277,15 @@ func (a *Attempts) revoke(ctx context.Context, h ledger.Hold) error {
 	if err != nil {
 		return err
 	}
-	if cm.Annotations[drainMarker] != "" && ctl.PermitPodUID == "" {
+	if cm.Annotations[drainMarker] != "" && ctl.PermitPodUID == "" && ctl.CheckpointRequest == nil {
 		return nil
 	}
 	if _, err := a.authorizeDrain(ctx, h); err != nil {
 		return err
 	}
 	markDraining(cm)
-	return a.writePermit(ctx, cm, "")
+	ctl.PermitPodUID, ctl.CheckpointRequest = "", nil
+	return a.writeCheckpointControl(ctx, cm, ctl)
 }
 
 func (a *Attempts) ownedPods(ctx context.Context, h ledger.Hold) ([]*corev1.Pod, error) {
@@ -464,14 +467,22 @@ func (a *Attempts) observe(ctx context.Context, h ledger.Hold) (Observation, err
 		return Observation{}, err
 	}
 	obs := observation(h, job, pod)
-	if h.Node.UID != "" && obs.WorkerExitCode == nil {
+	if obs.Node.Name != "" && obs.WorkerExitCode == nil {
 		var node corev1.Node
-		found, err := a.get(ctx, client.ObjectKey{Name: h.Node.Name}, &node)
+		found, err := a.get(ctx, client.ObjectKey{Name: obs.Node.Name}, &node)
 		if err != nil {
 			return Observation{}, err
 		}
-		if !found || node.UID != h.Node.UID || nodeUnavailable(&node) {
+		if !found || h.Node.UID != "" && node.UID != h.Node.UID || nodeUnavailable(&node) {
 			obs.Reason = ReasonNodeLost
+		}
+	}
+	if obs.WorkerExitCode == nil && obs.Reason != ReasonNodeLost {
+		switch {
+		case job == nil && h.NativeJob.UID != "":
+			obs.Reason = ReasonJobMissing
+		case job != nil && !job.DeletionTimestamp.IsZero() || pod != nil && !pod.DeletionTimestamp.IsZero():
+			obs.Reason = ReasonAttemptTerminating
 		}
 	}
 	return obs, nil
@@ -496,6 +507,10 @@ func observation(h ledger.Hold, job *batchv1.Job, pod *corev1.Pod) Observation {
 	}
 	obs.PodPhase = pod.Status.Phase
 	if pod.Spec.NodeName == "" {
+		if terminalPhase(pod.Status.Phase) {
+			obs.Reason = ReasonStartupFailed
+			return obs
+		}
 		if slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
 			return c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable
 		}) {
@@ -523,6 +538,10 @@ func observation(h ledger.Hold, job *batchv1.Job, pod *corev1.Pod) Observation {
 		return obs
 	}
 	if obs.Reason != ReasonNodeLost {
+		if terminalPhase(pod.Status.Phase) {
+			obs.Reason = ReasonStartupFailed
+			return obs
+		}
 		for _, status := range pod.Status.ContainerStatuses {
 			if status.Name == workerName && status.State.Running != nil {
 				obs.StartedAt, obs.Reason = status.State.Running.StartedAt.Time, ReasonWorkerRunning

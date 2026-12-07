@@ -250,25 +250,26 @@ func (s *Scheduler) projectVictim(ctx context.Context, d *ledger.Decision, key l
 	if err := s.live.Get(ctx, client.ObjectKey{Namespace: s.attempts.Namespace(), Name: h.JobName}, &job); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if job.UID != key.JobUID || !job.DeletionTimestamp.IsZero() || job.Status.Phase == api.PhaseSucceeded || job.Status.Phase == api.PhaseFailed || job.Status.Phase == api.PhaseCancelled {
+	if job.UID != key.JobUID || !retired && !runnable(&job) {
 		return nil
 	}
 	before := job.Status.DeepCopy()
 	job.Status.ObservedGeneration = job.Generation
 	job.Status.LastDecision = decisionStatus(d)
 	if retired {
-		until := h.RetiredAt.Add(time.Duration(d.CooldownSeconds) * time.Second)
-		// metav1.Time serializes whole seconds; never round a cooldown down.
-		if rounded := until.Truncate(time.Second); !rounded.Equal(until) {
-			until = rounded.Add(time.Second)
+		attempt := job.Status.Attempt
+		if attempt == nil || attempt.Number != h.Key.Number || attempt.DrainedAt == nil {
+			return ledger.ErrConflict
 		}
+		attempt.OutcomeReason = "Preempted"
+		until := ceilTime(h.RetiredAt.Add(time.Duration(d.CooldownSeconds)*time.Second), time.Second)
 		if d.CooldownSeconds > 0 && (job.Status.CooldownUntil == nil || job.Status.CooldownUntil.Time.Before(until)) {
 			cooldown := metav1.NewTime(until)
 			job.Status.CooldownUntil = &cooldown
 		}
 		if runnable(&job) {
 			job.Status.Phase, job.Status.QueueReason = api.PhaseQueued, "Preempted"
-			queued := metav1.NewTime(h.RetiredAt)
+			queued := metav1.NewTime(ceilTime(h.RetiredAt, time.Second))
 			job.Status.QueuedSince = &queued
 			meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: api.ConditionQueued, Status: metav1.ConditionTrue,
 				ObservedGeneration: job.Generation, Reason: "Preempted", Message: "Worker drained after voluntary preemption"})

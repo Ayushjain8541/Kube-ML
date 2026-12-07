@@ -133,6 +133,16 @@ type JobAttemptStatus struct {
 	AdmittedAt *metav1.Time            `json:"admittedAt,omitempty"`
 	StartedAt  *metav1.Time            `json:"startedAt,omitempty"`
 	DrainedAt  *metav1.Time            `json:"drainedAt,omitempty"`
+	// OutcomeReason records the applied retirement outcome for this exact attempt.
+	OutcomeReason string `json:"outcomeReason,omitempty"`
+}
+
+// RetryStatus accounts for retries granted to retired attempts, separately
+// from voluntary stops. NotBefore gates admission after a failed attempt.
+type RetryStatus struct {
+	PlacementRetries int32             `json:"placementRetries,omitempty"`
+	CrashRetries     int32             `json:"crashRetries,omitempty"`
+	NotBefore        *metav1.MicroTime `json:"notBefore,omitempty"`
 }
 
 type CheckpointStatus struct {
@@ -173,6 +183,7 @@ type TrainingJobStatus struct {
 	QueuedMillis  int64        `json:"queuedMillis,omitempty"`
 	QueuedSince   *metav1.Time `json:"queuedSince,omitempty"`
 	CooldownUntil *metav1.Time `json:"cooldownUntil,omitempty"`
+	Retry         *RetryStatus `json:"retry,omitempty"`
 }
 
 // +kubebuilder:object:root=true
