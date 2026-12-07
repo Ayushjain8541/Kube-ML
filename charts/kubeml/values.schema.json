@@ -1,0 +1,98 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "labelKey": {
+      "type": "string",
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$",
+      "not": {"pattern": "^[^/]{254,}/"}
+    },
+    "labelValue": {
+      "type": "string",
+      "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
+    }
+  },
+  "type": "object",
+  "required": ["replicaCount", "image", "pool", "metrics"],
+  "properties": {
+    "replicaCount": {"type": "integer", "minimum": 1, "maximum": 10},
+    "image": {
+      "type": "object",
+      "required": ["repository", "pullPolicy"],
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string"},
+        "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inCluster"],
+      "properties": {
+        "inCluster": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "tlsSecretName"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "tlsSecretName": {"type": "string", "maxLength": 253, "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$"}
+          },
+          "if": {"properties": {"enabled": {"const": true}}},
+          "then": {"properties": {"tlsSecretName": {"minLength": 1}}},
+          "else": {"properties": {"tlsSecretName": {"maxLength": 0}}}
+        }
+      }
+    },
+    "pool": {
+      "type": "object",
+      "required": ["capacity", "nodeSelector", "tolerations"],
+      "additionalProperties": false,
+      "properties": {
+        "capacity": {
+          "type": "object",
+          "required": ["cpuMilli", "memoryBytes", "gpus"],
+          "additionalProperties": false,
+          "properties": {
+            "cpuMilli": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+            "memoryBytes": {"type": "integer", "minimum": 1, "maximum": 1125899906842624},
+            "gpus": {"type": "integer", "minimum": 0, "maximum": 1000000}
+          }
+        },
+        "nodeSelector": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/definitions/labelKey"},
+          "additionalProperties": {"$ref": "#/definitions/labelValue"}
+        },
+        "tolerations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "key": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/labelKey"}]},
+              "operator": {"enum": ["", "Equal", "Exists"]},
+              "value": {"$ref": "#/definitions/labelValue"},
+              "effect": {"enum": ["", "NoSchedule", "PreferNoSchedule", "NoExecute"]},
+              "tolerationSeconds": {"type": "integer", "minimum": 0}
+            },
+            "allOf": [
+              {
+                "if": {"required": ["key"], "properties": {"key": {"minLength": 1}}},
+                "else": {"required": ["operator"], "properties": {"operator": {"const": "Exists"}}}
+              },
+              {
+                "if": {"required": ["operator"], "properties": {"operator": {"const": "Exists"}}},
+                "then": {"properties": {"value": {"const": ""}}}
+              },
+              {
+                "if": {"required": ["tolerationSeconds"]},
+                "then": {"required": ["effect"], "properties": {"effect": {"const": "NoExecute"}}}
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

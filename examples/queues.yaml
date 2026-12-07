@@ -1,0 +1,15 @@
+# One CPU slot shared by the two example TrainingJobs.
+apiVersion: scheduling.kubeml.io/v1alpha1
+kind: TrainingQueue
+metadata:
+  name: checkpoint-aware
+spec:
+  policy: CheckpointAware
+  budget:
+    cpuMilli: 1000
+    memoryBytes: 2147483648
+    gpus: 0
+  minRunSeconds: 1
+  cooldownSeconds: 2
+  graceSeconds: 10
+  graceExpiry: Abort

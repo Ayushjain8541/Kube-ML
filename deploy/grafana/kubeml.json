@@ -1,0 +1,105 @@
+{
+  "title": "KubeML Scheduler",
+  "uid": "kubeml-scheduler",
+  "schemaVersion": 39,
+  "version": 1,
+  "tags": ["kubeml", "scheduling"],
+  "refresh": "15s",
+  "time": {"from": "now-1h", "to": "now"},
+  "templating": {"list": [{"name": "prometheus", "label": "Prometheus", "type": "datasource", "query": "prometheus"}]},
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "CPU occupancy and reservations",
+      "description": "Reservations charge the budget until verified retirement. Occupancy is a separate observation, not an additional charge.",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "gridPos": {"x": 0, "y": 0, "w": 8, "h": 8},
+      "fieldConfig": {"defaults": {"unit": "suffix: mCPU", "min": 0}},
+      "targets": [
+        {"refId": "A", "expr": "max by (queue) (kubeml_resources_reserved{resource=\"cpu_millicores\"})", "legendFormat": "{{queue}} reserved"},
+        {"refId": "B", "expr": "max by (queue) (kubeml_resources_occupied{resource=\"cpu_millicores\"})", "legendFormat": "{{queue}} occupied"}
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Memory occupancy and reservations",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "gridPos": {"x": 8, "y": 0, "w": 8, "h": 8},
+      "fieldConfig": {"defaults": {"unit": "bytes", "min": 0}},
+      "targets": [
+        {"refId": "A", "expr": "max by (queue) (kubeml_resources_reserved{resource=\"memory_bytes\"})", "legendFormat": "{{queue}} reserved"},
+        {"refId": "B", "expr": "max by (queue) (kubeml_resources_occupied{resource=\"memory_bytes\"})", "legendFormat": "{{queue}} occupied"}
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "GPU occupancy and reservations",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "gridPos": {"x": 16, "y": 0, "w": 8, "h": 8},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "decimals": 0}},
+      "targets": [
+        {"refId": "A", "expr": "max by (queue) (kubeml_resources_reserved{resource=\"gpus\"})", "legendFormat": "{{queue}} reserved"},
+        {"refId": "B", "expr": "max by (queue) (kubeml_resources_occupied{resource=\"gpus\"})", "legendFormat": "{{queue}} occupied"}
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Oldest eligible queue wait",
+      "description": "Maximum accumulated eligible wait of jobs still pending admission. Zero when no jobs are eligible and waiting.",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}},
+      "targets": [{"refId": "A", "expr": "max by (queue) (kubeml_queue_seconds)", "legendFormat": "{{queue}}"}]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Checkpoint freshness",
+      "description": "Oldest last accepted checkpoint per queue among nonterminal jobs with an observation. Missing is unknown, not zero or restorable data.",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}},
+      "targets": [{"refId": "A", "expr": "max by (queue) (kubeml_checkpoint_age_seconds)", "legendFormat": "{{queue}}"}]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Scheduling decisions by policy and reason",
+      "description": "Process counters for preemption proposals and direct reservations. They reset on restart and do not count executions or native retirements.",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
+      "targets": [{"refId": "A", "expr": "sum by (queue, policy, reason) (kubeml_decisions_total)", "legendFormat": "{{queue}} {{policy}} {{reason}}"}]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Telemetry fallbacks and budget violations",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (queue, policy) (kubeml_telemetry_fallback_total)", "legendFormat": "{{queue}} {{policy}} fallback"},
+        {"refId": "B", "expr": "sum by (reason) (kubeml_budget_violations_total)", "legendFormat": "{{reason}} violation"}
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Grace, checkpoint and recovery latency (p95)",
+      "description": "Grace ends at authorization or abort, not at drain completion. Checkpoint and restore are worker-reported program time.",
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "gridPos": {"x": 0, "y": 24, "w": 24, "h": 8},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.95, sum by (le, queue, policy, reason) (rate(kubeml_preemption_grace_seconds_bucket[$__rate_interval])))", "legendFormat": "{{queue}} {{policy}} {{reason}} grace"},
+        {"refId": "B", "expr": "histogram_quantile(0.95, sum by (le, queue) (rate(kubeml_checkpoint_duration_seconds_bucket[$__rate_interval])))", "legendFormat": "{{queue}} checkpoint"},
+        {"refId": "C", "expr": "histogram_quantile(0.95, sum by (le, queue) (rate(kubeml_recovery_duration_seconds_bucket[$__rate_interval])))", "legendFormat": "{{queue}} restore"}
+      ]
+    }
+  ]
+}
