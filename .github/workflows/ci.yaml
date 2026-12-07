@@ -23,6 +23,7 @@ jobs:
         with:
           version: ${{ env.HELM_VERSION }}
       - run: make check-generated
+      - run: bash hack/kind_test.sh
       - run: helm lint charts/kubeml --set 'pool.nodeSelector.dedicated=kubeml'
       - run: helm template contract charts/kubeml --include-crds --set 'pool.nodeSelector.dedicated=kubeml' >/dev/null
       - run: make test-envtest PKG=./api/v1alpha1 RUN='^TestAPIServerValidation$'

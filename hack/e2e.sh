@@ -7,8 +7,12 @@ root=$PWD
 # Also provide the image preparation command for fresh benchmark clusters.
 images() {
     local endpoint
-    endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)")}
-    if [[ $endpoint != unix://* ]]; then
+    if [[ -n ${DOCKER_CONTEXT:-} || -z ${DOCKER_HOST:-} ]]; then
+        endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' "${DOCKER_CONTEXT:-$(docker context show)}")
+    else
+        endpoint=$DOCKER_HOST
+    fi
+    if [[ $endpoint != unix://* || $endpoint == *$'\n'* ]]; then
         echo 'kind acceptance requires a local Unix Docker socket' >&2
         return 2
     fi

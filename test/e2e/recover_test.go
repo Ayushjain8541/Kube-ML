@@ -51,7 +51,11 @@ func TestKindRestartAndForcedExit(t *testing.T) {
 	h.exactRestore(trace, 2, 5)
 	h.assertUpdates(trace, 1, 1, 5)
 	h.assertUpdates(trace, 2, 6, 15)
-	h.emptyLedger()
+	incoming := h.job(high.Name)
+	h.verifyRestartHistory(h.emptyLedger(),
+		ledger.AttemptKey{JobUID: first.trainingUID, Number: 1},
+		ledger.AttemptKey{JobUID: incoming.UID, Number: 1},
+		ledger.AttemptKey{JobUID: finished.UID, Number: 2})
 }
 
 func TestKindCorruptCheckpoint(t *testing.T) {

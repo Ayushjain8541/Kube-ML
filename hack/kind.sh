@@ -11,11 +11,16 @@ fi
 state_root=${KIND_STATE_DIR:-${TMPDIR:-/tmp}/kubeml-kind-${UID}}
 state=$state_root/$name
 config=$state/kubeconfig
+owner=$state/owned-cluster
 node_image=kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a
 
 # Do not provision or delete on a remote Docker context.
-endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)")}
-if [[ $endpoint != unix://* ]]; then
+if [[ -n ${DOCKER_CONTEXT:-} || -z ${DOCKER_HOST:-} ]]; then
+    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' "${DOCKER_CONTEXT:-$(docker context show)}")
+else
+    endpoint=$DOCKER_HOST
+fi
+if [[ $endpoint != unix://* || $endpoint == *$'\n'* ]]; then
     echo 'kind acceptance requires a local Unix Docker socket' >&2
     exit 2
 fi
@@ -24,19 +29,67 @@ unset DOCKER_CONTEXT
 export KUBECONFIG=$config
 kubectl_kind() { kubectl --kubeconfig "$config" --context "kind-$name" "$@"; }
 
+daemon_id() {
+    local id
+    id=$(docker info --format '{{.ID}}')
+    [[ -n $id && $id != *[[:space:]]* ]] || {
+        echo 'cannot establish local Docker daemon identity' >&2
+        return 1
+    }
+    printf '%s\n' "$id"
+}
+
+cluster_nodes() {
+    docker ps --all --no-trunc --filter "label=io.x-k8s.kind.cluster=$name" --format '{{.Names}} {{.ID}}' | LC_ALL=C sort
+}
+
+capture_nodes() {
+    local node id extra
+    local expected=("$name-control-plane" "$name-worker" "$name-worker2")
+    nodes=$(cluster_nodes) || return
+    ids=()
+    while read -r node id extra; do
+        if [[ ${#ids[@]} -ge ${#expected[@]} || $node != "${expected[${#ids[@]}]}" ||
+              ! $id =~ ^[a-f0-9]{64}$ || -n $extra ]]; then
+            echo "unexpected node identity or membership for $name" >&2
+            return 1
+        fi
+        ids+=("$id")
+    done <<<"$nodes"
+    [[ ${#ids[@]} == ${#expected[@]} ]] || {
+        echo "incomplete node membership for $name" >&2
+        return 1
+    }
+}
+
+ownership_record() { printf '%s\n' "$name" "$endpoint" "$daemon" "$nodes"; }
+
+cleanup_failed_up() {
+    local status=$?
+    trap - EXIT
+    if [[ -f $owner ]]; then
+        "$0" down || :
+    else
+        echo "no verified node ownership for $name; retaining unverified bootstrap resources" >&2
+    fi
+    exit "$status"
+}
+
 case ${1:-} in
     up)
         mkdir -p "$state_root"
         mkdir "$state" # Lock ownership; never adopt or overwrite existing state.
         trap 'rmdir "$state"' EXIT
-        clusters=$(kind get clusters)
-        if grep -Fxq "$name" <<<"$clusters"; then
+        daemon=$(daemon_id)
+        existing=$(cluster_nodes)
+        if [[ -n $existing ]]; then
             echo "refusing to adopt existing kind cluster $name" >&2
             exit 1
         fi
-        printf '%s\n' "$name" > "$state/owned-cluster"
-        trap '"$0" down' EXIT
-        kind create cluster --name "$name" --kubeconfig "$config" --image "$node_image" --wait 90s --config=- <<'EOF'
+        trap cleanup_failed_up EXIT
+        # kind's own failed-bootstrap deletion resolves nodes by name. Do
+        # not authorize that path before we can record an exact node set.
+        kind create cluster --retain --name "$name" --kubeconfig "$config" --image "$node_image" --wait 90s --config=- <<'EOF'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
@@ -44,6 +97,10 @@ nodes:
 - role: worker
 - role: worker
 EOF
+        capture_nodes
+        [[ $(daemon_id) == "$daemon" ]] || { echo 'Docker daemon changed during kind creation' >&2; exit 1; }
+        ownership_record > "$owner.new"
+        mv -- "$owner.new" "$owner"
         [[ $(kubectl --kubeconfig "$config" config current-context) == "kind-$name" ]]
         kubectl_kind wait --for=condition=Ready --all nodes --timeout=90s
         kubectl_kind label nodes -l '!node-role.kubernetes.io/control-plane' scheduling.kubeml.io/pool=acceptance
@@ -53,12 +110,19 @@ EOF
         printf 'Owned kind cluster %s; kubeconfig: %s\n' "$name" "$config"
         ;;
     down)
-        [[ -f "$state/owned-cluster" && $(<"$state/owned-cluster") == "$name" ]] || {
-            echo "refusing to delete cluster $name without this harness's ownership marker" >&2
+        [[ -f $owner ]] || {
+            echo "refusing to delete cluster $name without recorded node ownership" >&2
             exit 1
         }
-        kind delete cluster --name "$name" --kubeconfig "$config"
-        rm -f -- "$config" "$state/owned-cluster"
+        daemon=$(daemon_id)
+        capture_nodes
+        [[ $(<"$owner") == "$(ownership_record)" ]] || {
+            echo "refusing to delete $name: Docker endpoint, daemon or node set changed" >&2
+            exit 1
+        }
+        # Use the verified immutable IDs, not names or a second kind lookup.
+        docker rm --force --volumes "${ids[@]}"
+        rm -f -- "$config" "$owner"
         rmdir "$state"
         ;;
     *) echo 'Usage: KIND_CLUSTER_NAME=kubeml-unique hack/kind.sh up|down' >&2; exit 2 ;;

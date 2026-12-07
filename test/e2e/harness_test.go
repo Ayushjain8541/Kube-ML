@@ -66,9 +66,10 @@ type attempt struct {
 }
 
 type persisted struct {
-	Epoch    ledger.Epoch
-	Holds    []ledger.Hold
-	Decision *ledger.Decision
+	ResourceVersion string `json:"resourceVersion"`
+	Epoch           ledger.Epoch
+	Holds           []ledger.Hold
+	Decision        *ledger.Decision
 }
 
 type podEvent struct {
@@ -99,7 +100,8 @@ func install(t *testing.T, poolCPU int64, replicas int) *harness {
 	}
 	owner, err := os.ReadFile(filepath.Join(filepath.Dir(config), "owned-cluster"))
 	ok(t, err)
-	if clusterContext != "kind-"+strings.TrimSpace(string(owner)) {
+	ownerName, _, complete := strings.Cut(string(owner), "\n")
+	if !complete || clusterContext != "kind-"+ownerName {
 		t.Fatal("kubeconfig and kind ownership marker disagree")
 	}
 	raw, err := clientcmd.LoadFromFile(config)
@@ -284,11 +286,12 @@ func (h *harness) phase(name string, want api.Phase) *api.TrainingJob {
 
 func parseState(cm *corev1.ConfigMap) (persisted, error) {
 	var s persisted
+	var err error
 	if text := cm.Data["state.json"]; text != "" {
-		err := json.Unmarshal([]byte(text), &s)
-		return s, err
+		err = json.Unmarshal([]byte(text), &s)
 	}
-	return s, nil
+	s.ResourceVersion = cm.ResourceVersion
+	return s, err
 }
 
 func (h *harness) state() persisted {
@@ -326,11 +329,55 @@ func (h *harness) noHold(uid types.UID) {
 	}
 }
 
-func (h *harness) emptyLedger() {
+func (h *harness) emptyLedger() persisted {
 	h.t.Helper()
+	var final persisted
 	h.wait("all native holds and decisions released", func() bool {
-		s := h.state()
-		return len(s.Holds) == 0 && s.Decision == nil
+		final = h.state()
+		return final.Epoch.Number > 0 && len(final.Holds) == 0 && final.Decision == nil
+	})
+	return final
+}
+
+// Verify the hold order through the exact final version served by the live
+// API. A current GET alone cannot prove a buffered watch was fully consumed.
+func (h *harness) verifyRestartHistory(final persisted, expected ...ledger.AttemptKey) {
+	h.t.Helper()
+	if final.ResourceVersion == "" {
+		h.t.Fatal("live final ledger has no resourceVersion")
+	}
+	h.wait("ledger watch reaches exact final resourceVersion "+final.ResourceVersion, func() bool {
+		h.obs.mu.Lock()
+		defer h.obs.mu.Unlock()
+		ok(h.t, h.obs.err)
+		end := slices.IndexFunc(h.obs.states, func(s persisted) bool { return s.ResourceVersion == final.ResourceVersion })
+		if end == -1 {
+			return false
+		}
+		if end < len(expected) || len(h.obs.states[end].Holds) != 0 || h.obs.states[end].Decision != nil {
+			h.t.Fatalf("short or nonfinal ledger history at %q: %d snapshots", final.ResourceVersion, end+1)
+		}
+		observed := make([]ledger.AttemptKey, 0, len(expected))
+		var previous ledger.AttemptKey
+		for _, s := range h.obs.states[:end] {
+			if len(s.Holds) == 0 {
+				previous = ledger.AttemptKey{}
+				continue
+			}
+			if len(s.Holds) != 1 {
+				h.t.Fatalf("single-slot history has overlapping holds at %q: %+v", s.ResourceVersion, s.Holds)
+			}
+			current := s.Holds[0].Key
+			if previous != current {
+				observed = append(observed, current)
+				previous = current
+			}
+		}
+		if !slices.Equal(observed, expected) {
+			h.t.Fatalf("ledger watch holds before final resourceVersion %q: got %v, want %v", final.ResourceVersion, observed, expected)
+		}
+		h.t.Logf("ledger watch consumed exact final resourceVersion %q after %d ordered snapshots; observed holds %v", final.ResourceVersion, end+1, observed)
+		return true
 	})
 }
 
@@ -547,15 +594,19 @@ func (o *observation) record(ctx context.Context, pods, states watch.Interface) 
 				err = fmt.Errorf("native Pod watch ended (%s)", e.Type)
 			}
 		case e, open := <-states.ResultChan():
-			if cm, ok := e.Object.(*corev1.ConfigMap); open && ok {
+			switch cm, ok := e.Object.(*corev1.ConfigMap); {
+			case !open || !ok || (e.Type != watch.Added && e.Type != watch.Modified):
+				err = fmt.Errorf("ledger watch ended or returned an invalid event (%s)", e.Type)
+			case cm.ResourceVersion == "":
+				err = fmt.Errorf("ledger watch returned an event without resourceVersion")
+			default:
 				var snapshot persisted
-				if snapshot, err = parseState(cm); err == nil {
+				snapshot, err = parseState(cm)
+				if err == nil {
 					o.mu.Lock()
 					o.states = append(o.states, snapshot)
 					o.mu.Unlock()
 				}
-			} else {
-				err = fmt.Errorf("ledger watch ended (%s)", e.Type)
 			}
 		}
 		if err != nil {

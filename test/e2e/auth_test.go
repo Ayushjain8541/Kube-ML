@@ -162,6 +162,12 @@ func TestKindWorkerAccess(t *testing.T) {
 	})
 
 	ok(t, h.api.Get(h.ctx, key(foreign.Namespace, foreign.Name), foreign))
+	ok(t, h.api.Get(h.ctx, key(foreignQueue.Namespace, foreignQueue.Name), foreignQueue))
+	queueStatus := foreignQueue.Status
+	if queueStatus.ObservedGeneration != 0 || len(queueStatus.Conditions) != 0 ||
+		queueStatus.Reserved != (api.Resources{}) || queueStatus.Occupied != (api.Resources{}) {
+		t.Fatalf("namespaced release published managed status on outside TrainingQueue: %+v", queueStatus)
+	}
 	jobs, err := h.kube.BatchV1().Jobs(namespace).List(h.ctx, metav1.ListOptions{})
 	ok(t, err)
 	claims, err := h.kube.CoreV1().PersistentVolumeClaims(namespace).List(h.ctx, metav1.ListOptions{})
