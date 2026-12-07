@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -54,6 +55,7 @@ type Store struct {
 	client           client.Client
 	key              client.ObjectKey
 	uid              types.UID
+	identityUID      types.UID
 	bootstrapVersion string
 	writerEpoch      atomic.Pointer[Epoch]
 }
@@ -89,7 +91,7 @@ func (s *Store) Load(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	state, err := readState(cm)
+	state, err := s.readState(cm)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -111,14 +113,13 @@ func (s *Store) BeginEpoch(ctx context.Context, leader string) (Snapshot, error)
 		return Snapshot{}, err
 	}
 	var state State
-	if _, hasDigest := cm.Annotations[stateDigestAnnotation]; !hasDigest && s.bootstrapVersion != "" &&
-		cm.ResourceVersion == s.bootstrapVersion && len(cm.Data) == 0 && len(cm.BinaryData) == 0 {
-		if err := s.checkBootstrap(ctx); err != nil {
+	if s.bootstrapVersion != "" && cm.ResourceVersion == s.bootstrapVersion && pristine(cm) {
+		if err := checkBootstrap(ctx, s.client, s.key.Namespace); err != nil {
 			return Snapshot{}, err
 		}
 		state = State{SchemaVersion: SchemaVersion, Holds: make(map[AttemptKey]Hold)}
 	} else {
-		state, err = readState(cm)
+		state, err = s.readState(cm)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -164,9 +165,17 @@ func (s *Store) Reserve(ctx context.Context, from Snapshot, h Hold, queueCap, po
 	}
 	if h.NativeJob.UID != "" || h.Pod != (ObjectIdentity{}) || h.Node != (ObjectIdentity{}) ||
 		!h.BoundAt.IsZero() || !h.PermittedAt.IsZero() || !h.DrainStartedAt.IsZero() || h.Stop != (StopProof{}) || !h.RetiredAt.IsZero() ||
+		h.Report != (AcceptedReport{}) ||
 		!validAttempt(AttemptIdentity{Key: h.Key, JobName: h.JobName}) || !h.Queue.valid() || !validFacts(h) ||
 		h.Resources.CPUMilli <= 0 || h.Resources.MemoryBytes <= 0 || h.Resources.GPUs < 0 {
 		return Snapshot{}, invalid("invalid new reservation for %+v", h.Key)
+	}
+	if d := state.Decision; d != nil && d.Incoming.Key.JobUID == h.Key.JobUID {
+		for _, victim := range d.Victims {
+			if _, held := state.Holds[victim.Key]; held {
+				return Snapshot{}, ErrBudget
+			}
+		}
 	}
 	queue, pool := h.Resources, h.Resources
 	for _, previous := range state.Holds {
@@ -195,12 +204,16 @@ func (s *Store) Reserve(ctx context.Context, from Snapshot, h Hold, queueCap, po
 }
 
 func checkTransitions(current, next State) error {
+	if err := checkDecisionTransition(current.Decision, next.Decision, next.Holds); err != nil {
+		return err
+	}
 	for key, h := range next.Holds {
 		old, found := current.Holds[key]
 		if !found {
 			return invalid("attempt %+v must be added with Reserve", key)
 		}
 		if h.JobName != old.JobName || h.Queue != old.Queue || h.Resources != old.Resources || !h.ReservedAt.Equal(old.ReservedAt) ||
+			h.EffectivePriority != old.EffectivePriority ||
 			(old.NativeJob.Name != "" && old.NativeJob.Name != h.NativeJob.Name) ||
 			(old.NativeJob.UID != "" && old.NativeJob.UID != h.NativeJob.UID) ||
 			(old.Pod.UID != "" && old.Pod != h.Pod) || (old.Node.UID != "" && old.Node != h.Node) ||
@@ -208,6 +221,9 @@ func checkTransitions(current, next State) error {
 			(old.Stop.Kind != "" && (old.Stop.Kind != h.Stop.Kind || !old.Stop.At.Equal(h.Stop.At))) ||
 			!unchangedTime(old.DrainStartedAt, h.DrainStartedAt) || !unchangedTime(old.RetiredAt, h.RetiredAt) {
 			return invalid("attempt %+v rewrites immutable identity or execution facts", key)
+		}
+		if h.Report != old.Report && !reportAdvances(old.Report, h.Report) {
+			return invalid("attempt %+v rewrites accepted telemetry", key)
 		}
 		if !h.DrainStartedAt.IsZero() && old.PermittedAt.IsZero() && !h.PermittedAt.IsZero() {
 			return invalid("attempt %+v cannot be permitted after or with drain intent", key)
@@ -222,6 +238,46 @@ func checkTransitions(current, next State) error {
 		}
 	}
 	return nil
+}
+
+func checkDecisionTransition(old, next *Decision, holds map[AttemptKey]Hold) error {
+	switch {
+	case old == nil && next == nil:
+	case old == nil:
+		if next.Phase != DecisionGrace {
+			return invalid("new preemption must persist grace before stop")
+		}
+	case next == nil:
+		if old.Phase == DecisionStop {
+			for _, victim := range old.Victims {
+				if _, held := holds[victim.Key]; held {
+					return invalid("cannot abandon authorized drain of %+v", victim.Key)
+				}
+			}
+		}
+	default:
+		copy := *next
+		copy.Phase = old.Phase
+		if !reflect.DeepEqual(*old, copy) || (old.Phase == DecisionStop && next.Phase != DecisionStop) {
+			return invalid("cannot rewrite a persisted preemption decision")
+		}
+	}
+	return nil
+}
+
+func reportAdvances(old, next AcceptedReport) bool {
+	oldVersion, version := old.Checkpoint, next.Checkpoint
+	return next.Seq > old.Seq && !next.AcceptedAt.Before(old.AcceptedAt) &&
+		(old.SourceUID == "" || old.SourceUID == next.SourceUID) &&
+		next.Step >= old.Step && next.ActiveMillis >= old.ActiveMillis &&
+		((version == oldVersion && next.CheckpointAcceptedAt.Equal(old.CheckpointAcceptedAt)) ||
+			(version.Sequence > oldVersion.Sequence && version.Step >= oldVersion.Step &&
+				version.ActiveMillis >= oldVersion.ActiveMillis && next.CheckpointAcceptedAt.Equal(next.AcceptedAt)))
+}
+
+func pristine(cm *corev1.ConfigMap) bool {
+	_, hasDigest := cm.Annotations[stateDigestAnnotation]
+	return !hasDigest && len(cm.Data) == 0 && len(cm.BinaryData) == 0
 }
 
 func unchangedTime(old, next time.Time) bool { return old.IsZero() || old.Equal(next) }
@@ -245,7 +301,7 @@ func (s *Store) current(ctx context.Context, from Snapshot) (*corev1.ConfigMap, 
 	if err != nil {
 		return nil, State{}, err
 	}
-	state, err := readState(cm)
+	state, err := s.readState(cm)
 	if err != nil {
 		return nil, State{}, err
 	}
@@ -263,7 +319,7 @@ func (s *Store) write(ctx context.Context, cm *corev1.ConfigMap, state State) (S
 	if err := validate(state); err != nil {
 		return Snapshot{}, err
 	}
-	data, err := encode(cm.UID, state)
+	data, err := encode(cm.UID, s.identityUID, state)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -283,14 +339,14 @@ func (s *Store) write(ctx context.Context, cm *corev1.ConfigMap, state State) (S
 		return Snapshot{}, fmt.Errorf("write ledger ConfigMap %s: %w", s.key, err)
 	}
 	// Return the persisted state, not the caller's mutable map or decision.
-	stored, err := readState(cm)
+	stored, err := s.readState(cm)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	return snapshot(cm, stored), nil
 }
 
-func readState(cm *corev1.ConfigMap) (State, error) {
+func (s *Store) readState(cm *corev1.ConfigMap) (State, error) {
 	raw := cm.Data[stateKey]
 	if len(raw) == 0 || len(raw) > maxStateBytes {
 		return State{}, invalid("missing or oversized state.json")
@@ -299,7 +355,7 @@ func readState(cm *corev1.ConfigMap) (State, error) {
 	if cm.Annotations[stateDigestAnnotation] != stateDigest(data) {
 		return State{}, invalid("state.json does not match the current ledger digest")
 	}
-	return decode(cm.UID, data)
+	return decode(cm.UID, s.identityUID, data)
 }
 
 func stateDigest(data []byte) string {
@@ -313,10 +369,10 @@ func snapshot(cm *corev1.ConfigMap, state State) Snapshot {
 	}}
 }
 
-func (s *Store) checkBootstrap(ctx context.Context) error {
-	namespace := client.InNamespace(s.key.Namespace)
+func checkBootstrap(ctx context.Context, live client.Client, ns string) error {
+	namespace := client.InNamespace(ns)
 	var jobs batchv1.JobList
-	if err := s.client.List(ctx, &jobs, namespace); err != nil {
+	if err := live.List(ctx, &jobs, namespace); err != nil {
 		return fmt.Errorf("list native Jobs for ledger bootstrap: %w", err)
 	}
 	for i := range jobs.Items {
@@ -325,7 +381,7 @@ func (s *Store) checkBootstrap(ctx context.Context) error {
 		}
 	}
 	var pods corev1.PodList
-	if err := s.client.List(ctx, &pods, namespace); err != nil {
+	if err := live.List(ctx, &pods, namespace); err != nil {
 		return fmt.Errorf("list Pods for ledger bootstrap: %w", err)
 	}
 	for i := range pods.Items {
@@ -334,13 +390,13 @@ func (s *Store) checkBootstrap(ctx context.Context) error {
 		}
 	}
 	var training api.TrainingJobList
-	if err := s.client.List(ctx, &training, namespace); err != nil {
+	if err := live.List(ctx, &training, namespace); err != nil {
 		return fmt.Errorf("list TrainingJobs for ledger bootstrap: %w", err)
 	}
 	for i := range training.Items {
 		job := &training.Items[i]
-		if a := job.Status.Attempt; a != nil && a.DrainedAt == nil {
-			return invalid("TrainingJob %s has an unretired attempt", job.Name)
+		if job.Status.Attempt != nil {
+			return invalid("TrainingJob %s already has managed execution history", job.Name)
 		}
 		switch job.Status.Phase {
 		case api.PhaseAdmitted, api.PhaseRunning, api.PhasePreempting:

@@ -378,6 +378,9 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              cooldownUntil:
+                format: date-time
+                type: string
               effectivePriority:
                 format: int64
                 type: integer
@@ -458,6 +461,14 @@ spec:
                 format: int64
                 type: integer
               queueReason:
+                type: string
+              queuedMillis:
+                description: QueuedMillis is the frozen, accumulated eligible queue
+                  time.
+                format: int64
+                type: integer
+              queuedSince:
+                format: date-time
                 type: string
             type: object
         required:

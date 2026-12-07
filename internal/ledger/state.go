@@ -67,10 +67,11 @@ type StopProof struct {
 }
 
 type Hold struct {
-	Key       AttemptKey     `json:"key"`
-	JobName   string         `json:"jobName"`
-	Queue     ObjectIdentity `json:"queue"`
-	Resources api.Resources  `json:"resources"`
+	Key               AttemptKey     `json:"key"`
+	JobName           string         `json:"jobName"`
+	Queue             ObjectIdentity `json:"queue"`
+	Resources         api.Resources  `json:"resources"`
+	EffectivePriority int64          `json:"effectivePriority,omitempty"`
 	// NativeJob.Name can precede creation; its UID is recorded once observed.
 	NativeJob   ObjectIdentity `json:"nativeJob,omitzero"`
 	Pod         ObjectIdentity `json:"pod,omitzero"`
@@ -82,9 +83,36 @@ type Hold struct {
 	DrainStartedAt time.Time `json:"drainStartedAt,omitzero"`
 	Stop           StopProof `json:"stop,omitzero"`
 	// RetiredAt attests that the native Job and all its owned pods are gone.
-	RetiredAt      time.Time `json:"retiredAt,omitzero"`
-	RetryNotBefore time.Time `json:"retryNotBefore,omitzero"`
-	CooldownUntil  time.Time `json:"cooldownUntil,omitzero"`
+	RetiredAt      time.Time      `json:"retiredAt,omitzero"`
+	RetryNotBefore time.Time      `json:"retryNotBefore,omitzero"`
+	CooldownUntil  time.Time      `json:"cooldownUntil,omitzero"`
+	Report         AcceptedReport `json:"report,omitzero"`
+}
+
+// CheckpointVersion is the immutable commit described by the worker report.
+// Sequence is scoped to the receiving hold's attempt.
+type CheckpointVersion struct {
+	Attempt      int64 `json:"attempt"`
+	Sequence     int64 `json:"sequence"`
+	Step         int64 `json:"step"`
+	ActiveMillis int64 `json:"activeMillis"`
+	WriteMillis  int64 `json:"writeMillis"`
+}
+
+// AcceptedReport is scoped to the exact held Pod, which cannot change once
+// selected. The original times and high-water mark survive a writer change.
+type AcceptedReport struct {
+	SourceUID            types.UID         `json:"sourceUID"`
+	Seq                  int64             `json:"seq"`
+	AcceptedAt           time.Time         `json:"acceptedAt"`
+	CheckpointCapable    bool              `json:"checkpointCapable"`
+	ActiveMillis         int64             `json:"activeMillis"`
+	Step                 int64             `json:"step"`
+	RestoreMillis        int64             `json:"restoreMillis"`
+	Checkpoint           CheckpointVersion `json:"checkpoint,omitzero"`
+	CheckpointAcceptedAt time.Time         `json:"checkpointAcceptedAt,omitzero"`
+	AckRequestID         string            `json:"ackRequestID,omitempty"`
+	AckControlUID        types.UID         `json:"ackControlUID,omitempty"`
 }
 
 type DecisionPhase string
@@ -95,12 +123,23 @@ const (
 )
 
 type Decision struct {
-	ID       string            `json:"id"`
-	Incoming AttemptIdentity   `json:"incoming"`
-	Victims  []AttemptIdentity `json:"victims"`
-	Phase    DecisionPhase     `json:"phase"`
-	Deadline time.Time         `json:"deadline"`
-	Reason   string            `json:"reason"`
+	ID                 string            `json:"id"`
+	Incoming           AttemptIdentity   `json:"incoming"`
+	Victims            []AttemptIdentity `json:"victims"`
+	Phase              DecisionPhase     `json:"phase"`
+	Deadline           time.Time         `json:"deadline"`
+	Reason             string            `json:"reason"`
+	Queue              ObjectIdentity    `json:"queue"`
+	IncomingGeneration int64             `json:"incomingGeneration"`
+	QueueGeneration    int64             `json:"queueGeneration"`
+	// Baselines retain the last accepted checkpoint sequence per victim, in
+	// Victims order. An empty expiry denotes immediate mode.
+	Baselines       []int64                  `json:"baselines"`
+	Expiry          api.GraceExpiry          `json:"expiry,omitempty"`
+	CooldownSeconds int32                    `json:"cooldownSeconds,omitempty"`
+	Policy          api.Policy               `json:"policy"`
+	Cost            api.SchedulingCostStatus `json:"cost"`
+	CostFallback    bool                     `json:"costFallback,omitempty"`
 }
 
 type State struct {
@@ -115,6 +154,7 @@ type State struct {
 type wireState[H any] struct {
 	SchemaVersion int       `json:"schemaVersion"`
 	LedgerUID     types.UID `json:"ledgerUID"`
+	IdentityUID   types.UID `json:"identityUID,omitempty"`
 	Epoch         Epoch     `json:"epoch"`
 	Holds         []H       `json:"holds"`
 	Decision      *Decision `json:"decision,omitempty"`
@@ -131,8 +171,8 @@ type decodedHold struct {
 	} `json:"resources"`
 }
 
-func encode(uid types.UID, state State) ([]byte, error) {
-	w := wireState[Hold]{SchemaVersion: state.SchemaVersion, LedgerUID: uid, Epoch: state.Epoch,
+func encode(uid, identityUID types.UID, state State) ([]byte, error) {
+	w := wireState[Hold]{SchemaVersion: state.SchemaVersion, LedgerUID: uid, IdentityUID: identityUID, Epoch: state.Epoch,
 		Holds: make([]Hold, 0, len(state.Holds)), Decision: state.Decision}
 	for _, h := range state.Holds {
 		w.Holds = append(w.Holds, h)
@@ -151,7 +191,7 @@ func encode(uid types.UID, state State) ([]byte, error) {
 	return data, nil
 }
 
-func decode(uid types.UID, data []byte) (State, error) {
+func decode(uid, identityUID types.UID, data []byte) (State, error) {
 	var w wireState[decodedHold]
 	issues, err := strictjson.UnmarshalStrict(data, &w)
 	if err != nil || len(issues) != 0 {
@@ -159,6 +199,9 @@ func decode(uid types.UID, data []byte) (State, error) {
 	}
 	if w.LedgerUID != uid || w.Holds == nil {
 		return State{}, invalid("missing holds or mismatched ConfigMap UID")
+	}
+	if w.IdentityUID != identityUID {
+		return State{}, invalid("persisted ledger points to a different provisioning binding")
 	}
 	s := State{SchemaVersion: w.SchemaVersion, Epoch: w.Epoch, Holds: make(map[AttemptKey]Hold, len(w.Holds)), Decision: w.Decision}
 	for _, entry := range w.Holds {
@@ -205,24 +248,46 @@ func validate(s State) error {
 	}
 	if d := s.Decision; d != nil {
 		if strings.TrimSpace(d.ID) == "" || strings.TrimSpace(d.Reason) == "" || d.Deadline.IsZero() ||
-			(d.Phase != DecisionGrace && d.Phase != DecisionStop) || !validAttempt(d.Incoming) || len(d.Victims) == 0 {
+			(d.Phase != DecisionGrace && d.Phase != DecisionStop) || !validAttempt(d.Incoming) || !d.Queue.valid() ||
+			d.IncomingGeneration <= 0 || d.QueueGeneration <= 0 || d.CooldownSeconds < 0 ||
+			(d.Policy != api.PolicyPriorityOnly && d.Policy != api.PolicyCheckpointAware) ||
+			(d.Expiry != "" && d.Expiry != api.GraceExpiryAbort && d.Expiry != api.GraceExpiryUseLastCommitted) ||
+			len(d.Victims) == 0 || len(d.Baselines) != len(d.Victims) {
 			return invalid("invalid decision")
 		}
 		seen := make(map[types.UID]struct{}, len(d.Victims)+1)
 		seen[d.Incoming.Key.JobUID] = struct{}{}
-		for _, victim := range d.Victims {
+		for i, victim := range d.Victims {
 			_, duplicate := seen[victim.Key.JobUID]
-			if duplicate || !validAttempt(victim) {
+			if duplicate || !validAttempt(victim) || d.Baselines[i] < 0 {
 				return invalid("invalid or duplicate decision victim %+v", victim)
 			}
 			seen[victim.Key.JobUID] = struct{}{}
+			h, held := s.Holds[victim.Key]
+			if (d.Phase == DecisionGrace && !held) || (held && (h.JobName != victim.JobName || h.Queue != d.Queue || d.Baselines[i] > h.Report.Checkpoint.Sequence)) {
+				return invalid("decision victim does not match the held attempt %+v", victim.Key)
+			}
 		}
 	}
 	return nil
 }
 
+func validReport(h Hold) bool {
+	r, v := h.Report, h.Report.Checkpoint
+	if r == (AcceptedReport{}) {
+		return true
+	}
+	return validUID(r.SourceUID) && h.Pod.UID != "" && !h.PermittedAt.IsZero() && r.Seq > 0 &&
+		!r.AcceptedAt.Before(h.PermittedAt) && r.Step >= 0 && r.ActiveMillis >= 0 && r.RestoreMillis >= 0 &&
+		((v == (CheckpointVersion{}) && r.CheckpointAcceptedAt.IsZero()) ||
+			(v.Attempt == h.Key.Number && v.Sequence > 0 && v.Step >= 0 && v.Step <= r.Step &&
+				v.ActiveMillis >= 0 && v.ActiveMillis <= r.ActiveMillis && v.WriteMillis >= 0 &&
+				!r.CheckpointAcceptedAt.Before(h.PermittedAt) && !r.CheckpointAcceptedAt.After(r.AcceptedAt))) &&
+		((r.AckRequestID == "" && r.AckControlUID == "") || (r.AckRequestID != "" && validUID(r.AckControlUID) && v.Sequence > 0))
+}
+
 func validFacts(h Hold) bool {
-	if h.ReservedAt.IsZero() ||
+	if h.ReservedAt.IsZero() || !validReport(h) ||
 		(h.NativeJob != (ObjectIdentity{}) && (!validName(h.NativeJob.Name) || (h.NativeJob.UID != "" && !validUID(h.NativeJob.UID)))) ||
 		(h.Pod != (ObjectIdentity{}) && (!h.Pod.valid() || h.NativeJob.UID == "")) ||
 		(h.Node != (ObjectIdentity{}) && (!h.Node.valid() || h.Pod.UID == "" || h.BoundAt.IsZero())) ||

@@ -161,14 +161,18 @@ type TrainingJobStatus struct {
 	Phase Phase `json:"phase,omitempty"`
 	// +listType=map
 	// +listMapKey=type
-	Conditions         []metav1.Condition       `json:"conditions,omitempty"`
-	ObservedGeneration int64                    `json:"observedGeneration,omitempty"`
-	Attempt            *JobAttemptStatus        `json:"attempt,omitempty"`
-	LatestCheckpoint   *CheckpointStatus        `json:"latestCheckpoint,omitempty"`
-	ProgressStep       int64                    `json:"progressStep,omitempty"`
-	EffectivePriority  int64                    `json:"effectivePriority,omitempty"`
-	QueueReason        string                   `json:"queueReason,omitempty"`
+	Conditions         []metav1.Condition        `json:"conditions,omitempty"`
+	ObservedGeneration int64                     `json:"observedGeneration,omitempty"`
+	Attempt            *JobAttemptStatus         `json:"attempt,omitempty"`
+	LatestCheckpoint   *CheckpointStatus         `json:"latestCheckpoint,omitempty"`
+	ProgressStep       int64                     `json:"progressStep,omitempty"`
+	EffectivePriority  int64                     `json:"effectivePriority,omitempty"`
+	QueueReason        string                    `json:"queueReason,omitempty"`
 	LastDecision       *SchedulingDecisionStatus `json:"lastDecision,omitempty"`
+	// QueuedMillis is the frozen, accumulated eligible queue time.
+	QueuedMillis  int64        `json:"queuedMillis,omitempty"`
+	QueuedSince   *metav1.Time `json:"queuedSince,omitempty"`
+	CooldownUntil *metav1.Time `json:"cooldownUntil,omitempty"`
 }
 
 // +kubebuilder:object:root=true

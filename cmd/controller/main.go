@@ -1,30 +1,43 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	runtimecontroller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"kubeml.dev/scheduler/api/v1alpha1"
+	"kubeml.dev/scheduler/internal/controller"
+	"kubeml.dev/scheduler/internal/execution"
+	"kubeml.dev/scheduler/internal/ledger"
 )
 
 const leaderElectionID = "kubeml-controller"
-
-type poolConfig struct {
-	Capacity     v1alpha1.Resources  `json:"capacity"`
-	NodeSelector map[string]string   `json:"nodeSelector"`
-	Tolerations  []corev1.Toleration `json:"tolerations"`
-}
 
 func main() {
 	ctrl.SetLogger(zap.New())
@@ -43,17 +56,23 @@ func run() error {
 	if namespace == "" {
 		return errors.New("POD_NAMESPACE is required")
 	}
-	var pool poolConfig
+	var pool execution.PoolConfig
 	if err := json.Unmarshal([]byte(os.Getenv("KUBEML_POOL")), &pool); err != nil {
 		return fmt.Errorf("parse KUBEML_POOL: %w", err)
 	}
 	if len(pool.NodeSelector) == 0 || pool.Capacity.CPUMilli <= 0 || pool.Capacity.MemoryBytes <= 0 || pool.Capacity.GPUs < 0 {
 		return errors.New("KUBEML_POOL requires a node selector, positive CPU and memory, and nonnegative GPUs")
 	}
+	pool.GateImage = os.Getenv("KUBEML_GATE_IMAGE")
+	if pool.GateImage == "" {
+		return errors.New("KUBEML_GATE_IMAGE is required")
+	}
 
 	scheme := runtime.NewScheme()
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		return err
+	for _, add := range []func(*runtime.Scheme) error{v1alpha1.AddToScheme, corev1.AddToScheme, batchv1.AddToScheme, rbacv1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			return err
+		}
 	}
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
@@ -72,6 +91,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	live, err := client.New(cfg, client.Options{Scheme: scheme, Mapper: mgr.GetRESTMapper()})
+	if err != nil {
+		return err
+	}
+	if err := registerScheduler(mgr, live, namespace, pool); err != nil {
+		return err
+	}
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
 		return err
 	}
@@ -80,4 +106,62 @@ func run() error {
 	}
 	ctrl.Log.Info("starting namespace manager", "namespace", namespace, "poolCapacity", pool.Capacity)
 	return mgr.Start(ctrl.SetupSignalHandler())
+}
+
+func registerScheduler(mgr ctrl.Manager, live client.Client, namespace string, pool execution.PoolConfig) error {
+	key := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: namespace}}
+	enqueue := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
+		if obj.GetNamespace() != namespace {
+			return nil
+		}
+		return []reconcile.Request{key}
+	})
+	startup := make(chan event.GenericEvent, 1)
+	start := &corev1.ConfigMap{}
+	start.Namespace = namespace
+	startup <- event.GenericEvent{Object: start}
+	generation := builder.WithPredicates(predicate.GenerationChangedPredicate{})
+	managed := builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return obj.GetLabels()[ledger.ManagedLabel] == "true"
+	}))
+	r := &namespaceLeader{live: live, cfg: mgr.GetConfig(), namespace: namespace, pool: pool,
+		identity: os.Getenv("HOSTNAME") + "/" + string(uuid.NewUUID())}
+	// The manager cancels the controller on leadership loss and exits. A
+	// replacement manager gets a new reconciler and a fresh Store.
+	return ctrl.NewControllerManagedBy(mgr).Named("namespace-scheduler").
+		WithOptions(runtimecontroller.Options{MaxConcurrentReconciles: 1, NeedLeaderElection: ptr.To(true)}).
+		Watches(&v1alpha1.TrainingJob{}, enqueue, generation).
+		Watches(&v1alpha1.TrainingQueue{}, enqueue, generation).
+		Watches(&batchv1.Job{}, enqueue, managed).
+		Watches(&corev1.Pod{}, enqueue, managed).
+		WatchesRawSource(source.Channel(startup, enqueue)).
+		Complete(r)
+}
+
+type namespaceLeader struct {
+	live                client.Client
+	cfg                 *rest.Config
+	namespace, identity string
+	pool                execution.PoolConfig
+	scheduler           *controller.Scheduler
+}
+
+func (r *namespaceLeader) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if req.Namespace != r.namespace || req.Name != "" {
+		return ctrl.Result{}, nil
+	}
+	if r.scheduler == nil {
+		// No write authority is created in the follower or in the cache.
+		store, err := ledger.OpenBoundStore(ctx, r.live, r.cfg, r.namespace)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		snapshot, err := store.BeginEpoch(ctx, r.identity)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		attempts := execution.NewAttempts(r.live, store, r.namespace, snapshot.State.Epoch, r.pool)
+		r.scheduler = controller.NewScheduler(r.live, store, attempts, r.pool.Capacity, time.Now)
+	}
+	return r.scheduler.Reconcile(ctx, req)
 }

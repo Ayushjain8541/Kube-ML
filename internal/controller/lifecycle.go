@@ -10,6 +10,7 @@ import (
 	api "kubeml.dev/scheduler/api/v1alpha1"
 	"kubeml.dev/scheduler/internal/execution"
 	"kubeml.dev/scheduler/internal/ledger"
+	"kubeml.dev/scheduler/internal/policy"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,14 +33,23 @@ func NewLifecycle(live client.Client, store *ledger.Store, attempts *execution.A
 }
 
 func (l *Lifecycle) Admit(ctx context.Context, submitted *api.TrainingJob) error {
+	return l.admitFrom(ctx, submitted, nil, ledger.Snapshot{}, time.Now().UTC())
+}
+
+// admitFrom uses the exact snapshot that passed policy and projected-capacity
+// checks; it cannot substitute new queue or job inputs under that CAS token.
+func (l *Lifecycle) admitFrom(ctx context.Context, submitted *api.TrainingJob, plannedQueue *api.TrainingQueue, s ledger.Snapshot, now time.Time) error {
 	if submitted.Namespace != l.attempts.Namespace() {
 		return execution.ErrUnauthorized
 	}
 	// Load the CAS token before reading the attempt counter: a complete
 	// intervening reserve/retire/release cycle must fence this reservation.
-	s, err := l.snapshot(ctx)
-	if err != nil {
-		return err
+	if plannedQueue == nil {
+		var err error
+		s, err = l.snapshot(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	var job api.TrainingJob
 	if err := l.live.Get(ctx, client.ObjectKeyFromObject(submitted), &job); err != nil {
@@ -47,6 +57,9 @@ func (l *Lifecycle) Admit(ctx context.Context, submitted *api.TrainingJob) error
 	}
 	if submitted.UID != job.UID || !runnable(&job) {
 		return nil
+	}
+	if plannedQueue != nil && submitted.ResourceVersion != job.ResourceVersion {
+		return ledger.ErrConflict
 	}
 	var h ledger.Hold
 	for _, hold := range s.State.Holds {
@@ -63,6 +76,9 @@ func (l *Lifecycle) Admit(ctx context.Context, submitted *api.TrainingJob) error
 		if !queue.DeletionTimestamp.IsZero() {
 			return execution.ErrUnauthorized
 		}
+		if plannedQueue != nil && (queue.UID != plannedQueue.UID || queue.ResourceVersion != plannedQueue.ResourceVersion) {
+			return ledger.ErrConflict
+		}
 		number := int64(1)
 		if job.Status.Attempt != nil {
 			if job.Status.Attempt.Number == math.MaxInt64 {
@@ -73,22 +89,30 @@ func (l *Lifecycle) Admit(ctx context.Context, submitted *api.TrainingJob) error
 		key := ledger.AttemptKey{JobUID: job.UID, Number: number}
 		h = ledger.Hold{Key: key, JobName: job.Name,
 			Queue: ledger.ObjectIdentity{Name: queue.Name, UID: queue.UID}, Resources: job.Spec.Resources,
-			NativeJob: ledger.ObjectIdentity{Name: execution.AttemptName(key)}, ReservedAt: time.Now().UTC()}
+			NativeJob: ledger.ObjectIdentity{Name: execution.AttemptName(key)}, ReservedAt: now,
+			EffectivePriority: policy.EffectivePriority(pendingView(&job, &queue, now), queue.Spec)}
+		if job.Status.CooldownUntil != nil {
+			h.CooldownUntil = job.Status.CooldownUntil.Time.UTC()
+		}
 		if _, err := l.store.Reserve(ctx, s, h, queue.Spec.Budget, l.pool); err != nil {
 			return err
 		}
 	}
+	return l.resume(ctx, &job, h)
+}
+
+func (l *Lifecycle) resume(ctx context.Context, job *api.TrainingJob, h ledger.Hold) error {
 	if !h.DrainStartedAt.IsZero() || h.Stop.Kind != "" {
 		return nil
 	}
-	if err := l.mirror(ctx, &job, h, execution.Observation{}); err != nil {
+	if err := l.mirror(ctx, job, h, execution.Observation{}); err != nil {
 		return err
 	}
-	obs, err := l.attempts.Ensure(ctx, &job, h.Key)
+	obs, err := l.attempts.Ensure(ctx, job, h.Key)
 	if err != nil {
 		return err
 	}
-	return l.mirror(ctx, &job, h, obs)
+	return l.mirror(ctx, job, h, obs)
 }
 
 // RecordRetirement mirrors the attempt counter, drain time and restore
@@ -121,6 +145,7 @@ func (l *Lifecycle) RecordRetirement(ctx context.Context, key ledger.AttemptKey)
 	if err := mirrorAttempt(&job, h); err != nil {
 		return err
 	}
+	mirrorReport(&job, h.Report)
 	drained := metav1.NewTime(h.RetiredAt.Truncate(time.Second))
 	job.Status.Attempt.DrainedAt = &drained
 	if !h.PermittedAt.IsZero() && !meta.IsStatusConditionTrue(job.Status.Conditions, execution.RestoreRequiredCondition) {
@@ -171,6 +196,7 @@ func (l *Lifecycle) mirror(ctx context.Context, old *api.TrainingJob, h ledger.H
 	if err := mirrorAttempt(&job, current); err != nil {
 		return err
 	}
+	mirrorReport(&job, current.Report)
 	attempt := job.Status.Attempt
 	if !obs.StartedAt.IsZero() && attempt.StartedAt == nil {
 		started := metav1.NewTime(obs.StartedAt)
@@ -179,6 +205,10 @@ func (l *Lifecycle) mirror(ctx context.Context, old *api.TrainingJob, h ledger.H
 	// Don't erase a later state such as Preempting on idempotent Ensure.
 	if before.Attempt == nil || before.Attempt.Number < h.Key.Number || job.Status.Phase == "" || job.Status.Phase == api.PhaseQueued {
 		job.Status.Phase = api.PhaseAdmitted
+		job.Status.EffectivePriority = current.EffectivePriority
+		job.Status.QueueReason = ""
+		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: api.ConditionQueued, Status: metav1.ConditionFalse,
+			ObservedGeneration: job.Generation, Reason: "Reserved", Message: "The attempt has an admission hold"})
 		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: api.ConditionAdmitted, Status: metav1.ConditionTrue,
 			ObservedGeneration: job.Generation, Reason: "Reserved", Message: "Capacity reserved for the native attempt"})
 	}
@@ -199,6 +229,9 @@ func mirrorAttempt(job *api.TrainingJob, h ledger.Hold) error {
 		return execution.ErrUnauthorized
 	}
 	if job.Status.Attempt == nil || job.Status.Attempt.Number < h.Key.Number {
+		job.Status.QueuedMillis = queuedDuration(job, h.ReservedAt).Milliseconds()
+		job.Status.QueuedSince = nil
+		job.Status.ProgressStep = 0
 		admitted := metav1.NewTime(h.ReservedAt)
 		job.Status.Attempt = &api.JobAttemptStatus{Number: h.Key.Number, AdmittedAt: &admitted}
 	}
@@ -210,6 +243,18 @@ func mirrorAttempt(job *api.TrainingJob, h ledger.Hold) error {
 		attempt.PodRef = objectRef(job.Namespace, "v1", "Pod", h.Pod)
 	}
 	return nil
+}
+
+func mirrorReport(job *api.TrainingJob, r ledger.AcceptedReport) {
+	if r.Seq == 0 {
+		return
+	}
+	job.Status.ProgressStep = r.Step
+	v := r.Checkpoint
+	old := job.Status.LatestCheckpoint
+	if v.Sequence > 0 && (old == nil || v.Attempt > old.Attempt || v.Attempt == old.Attempt && v.Sequence > old.Sequence) {
+		job.Status.LatestCheckpoint = &api.CheckpointStatus{Attempt: v.Attempt, Sequence: v.Sequence, Step: v.Step, FirstAcceptedAt: metav1.NewTime(r.CheckpointAcceptedAt)}
+	}
 }
 
 func runnable(job *api.TrainingJob) bool {

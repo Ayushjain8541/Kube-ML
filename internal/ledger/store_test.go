@@ -270,6 +270,7 @@ func TestLedgerReleasesOnlyAfterVerifiedStopAndRetirement(t *testing.T) {
 		ID: "decision", Incoming: ledger.AttemptIdentity{Key: hold("incoming", "b", "b-uid", 1000).Key, JobName: "incoming"},
 		Victims: []ledger.AttemptIdentity{{Key: h.Key, JobName: h.JobName}},
 		Phase:   ledger.DecisionGrace, Deadline: h.PermittedAt.Add(time.Minute), Reason: "higher-priority",
+		Queue: h.Queue, IncomingGeneration: 1, QueueGeneration: 1, Baselines: []int64{0}, Policy: api.PolicyCheckpointAware,
 	}
 	_, err = store.Update(ctx, one, one.State)
 	ok(t, err)
@@ -315,6 +316,28 @@ func TestLedgerReleasesOnlyAfterVerifiedStopAndRetirement(t *testing.T) {
 	ok(t, err)
 	_, err = store.Reserve(ctx, two, hold("incoming", "b", "b-uid", 1000), capCPU(2000), capCPU(2000))
 	ok(t, err)
+}
+
+func TestLedgerStopDecisionCannotAbandonVictims(t *testing.T) {
+	ctx, store, _ := fixture(t)
+	h := hold("worker", "queue", "queue-uid", 1000)
+	s, err := store.Reserve(ctx, epoch(t, ctx, store, "leader"), h, capCPU(2000), capCPU(2000))
+	ok(t, err)
+	d := ledger.Decision{
+		ID: "decision", Incoming: ledger.AttemptIdentity{Key: ledger.AttemptKey{JobUID: "incoming", Number: 1}, JobName: "incoming"},
+		Victims: []ledger.AttemptIdentity{{Key: h.Key, JobName: h.JobName}},
+		Phase:   ledger.DecisionGrace, Deadline: h.ReservedAt.Add(time.Minute), Reason: "PreemptionRequired",
+		Queue: h.Queue, IncomingGeneration: 1, QueueGeneration: 1, Baselines: []int64{0}, Policy: api.PolicyCheckpointAware,
+	}
+	s.State.Decision = &d
+	s, err = store.Update(ctx, s, s.State)
+	ok(t, err)
+	s.State.Decision.Phase = ledger.DecisionStop
+	s, err = store.Update(ctx, s, s.State)
+	ok(t, err)
+	next := s.State
+	next.Decision = nil
+	isError(t, updateErr(ctx, store, s, next), ledger.ErrInvalidState)
 }
 
 func TestLedgerDrainIntentCannotBeClearedOrPermitIssuedAfterward(t *testing.T) {

@@ -10,6 +10,14 @@ metadata:
 apiVersion: v1
 kind: ConfigMap
 metadata:
+  name: kubeml-ledger-identity
+  namespace: {{ .Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
   name: kubeml-fences
   namespace: {{ .Release.Namespace | quote }}
   annotations:

@@ -1,0 +1,315 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"math"
+	"reflect"
+	"time"
+
+	api "kubeml.dev/scheduler/api/v1alpha1"
+	"kubeml.dev/scheduler/internal/accounting"
+	"kubeml.dev/scheduler/internal/execution"
+	"kubeml.dev/scheduler/internal/ledger"
+	"kubeml.dev/scheduler/internal/policy"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const observationInterval = time.Second
+
+// Scheduler processes a single namespace on one worker, using direct API reads
+// for its decisions. A new leader constructs a new Scheduler and Store.
+type Scheduler struct {
+	live      client.Client
+	store     *ledger.Store
+	attempts  *execution.Attempts
+	lifecycle *Lifecycle
+	now       func() time.Time
+}
+
+func NewScheduler(live client.Client, store *ledger.Store, attempts *execution.Attempts, pool api.Resources, now func() time.Time) *Scheduler {
+	return &Scheduler{live: live, store: store, attempts: attempts, lifecycle: NewLifecycle(live, store, attempts, pool), now: now}
+}
+
+func (s *Scheduler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if req.Namespace != s.attempts.Namespace() || req.Name != "" {
+		return ctrl.Result{}, nil
+	}
+	result, err := s.reconcile(ctx)
+	if errors.Is(err, ledger.ErrConflict) || apierrors.IsConflict(err) {
+		return ctrl.Result{RequeueAfter: time.Millisecond}, nil // recompute from live state
+	}
+	return result, err
+}
+
+func (s *Scheduler) reconcile(ctx context.Context) (ctrl.Result, error) {
+	snap, err := s.lifecycle.snapshot(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	requeue, p := observationInterval, (Preemption{scheduler: s})
+	previous := snap.State.Decision
+	var advanceErr error
+	if previous != nil && previous.Phase == ledger.DecisionStop {
+		// A durable stop is independent of new telemetry and pending jobs.
+		_, advanceErr = p.Advance(ctx, snap, s.now().UTC())
+		snap, err = s.lifecycle.snapshot(ctx)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	snap, err = s.ingestTelemetry(ctx, snap)
+	if err != nil {
+		return ctrl.Result{}, errors.Join(advanceErr, err)
+	}
+	if previous != nil && previous.Phase == ledger.DecisionGrace {
+		var after time.Duration
+		after, advanceErr = p.Advance(ctx, snap, s.now().UTC())
+		if after > 0 {
+			requeue = min(requeue, after)
+		}
+		snap, err = s.lifecycle.snapshot(ctx)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	now := s.now().UTC()
+	d := snap.State.Decision
+	v, err := s.view(ctx, snap, now, d == nil && previous == nil)
+	if err != nil {
+		return ctrl.Result{}, errors.Join(advanceErr, err)
+	}
+	result := ctrl.Result{RequeueAfter: requeue}
+	problems := errors.Join(advanceErr, s.attempts.SweepOrphans(ctx))
+	if d != nil && d.Phase == ledger.DecisionStop && !victimsHeld(d, snap) {
+		return ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, s.completeStop(ctx, snap, v, now))
+	}
+	in := v.policy
+	if d != nil {
+		in = directDuringDecision(v, snap)
+	}
+	choice := policy.Evaluate(in, now)
+	if choice.IncomingUID != "" {
+		job := v.jobs[choice.IncomingUID]
+		q := v.queues[job.Spec.QueueName]
+		if len(choice.Victims) != 0 {
+			err = s.propose(ctx, snap, v, choice, now)
+		} else {
+			err = s.lifecycle.admitFrom(ctx, job, q, snap, now)
+		}
+		return ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, err, s.resumeHeld(ctx, snap, v))
+	}
+	return result, errors.Join(problems, s.resumeHeld(ctx, snap, v), s.projectPending(ctx, v, d, previous, choice.Reason, now), s.projectQueues(ctx, snap, v))
+}
+
+type namespaceView struct {
+	policy   policy.Snapshot
+	jobs     map[types.UID]*api.TrainingJob
+	queues   map[string]*api.TrainingQueue
+	reserved map[types.UID]api.Resources
+}
+
+func (s *Scheduler) view(ctx context.Context, snap ledger.Snapshot, now time.Time, observeRunning bool) (namespaceView, error) {
+	ns := client.InNamespace(s.attempts.Namespace())
+	var jobs api.TrainingJobList
+	var queues api.TrainingQueueList
+	if err := s.live.List(ctx, &jobs, ns); err != nil {
+		return namespaceView{}, err
+	}
+	if err := s.live.List(ctx, &queues, ns); err != nil {
+		return namespaceView{}, err
+	}
+	v := namespaceView{jobs: make(map[types.UID]*api.TrainingJob, len(jobs.Items)), queues: make(map[string]*api.TrainingQueue, len(queues.Items)), reserved: make(map[types.UID]api.Resources)}
+	held := make(map[types.UID]struct{}, len(snap.State.Holds))
+	var poolUsed api.Resources
+	for key, h := range snap.State.Holds {
+		held[key.JobUID] = struct{}{}
+		// Ledger decoding proves the total across all holds fits in int64.
+		poolUsed, _ = accounting.Add(poolUsed, h.Resources)
+		v.reserved[h.Queue.UID], _ = accounting.Add(v.reserved[h.Queue.UID], h.Resources)
+	}
+	v.policy.PoolFree = subtract(s.lifecycle.pool, poolUsed)
+	for i := range queues.Items {
+		q := &queues.Items[i]
+		if q.DeletionTimestamp.IsZero() {
+			v.queues[q.Name] = q
+			v.policy.Queues = append(v.policy.Queues, policy.QueueView{UID: q.UID, Spec: q.Spec, Free: subtract(q.Spec.Budget, v.reserved[q.UID])})
+		}
+	}
+	for i := range jobs.Items {
+		j := &jobs.Items[i]
+		v.jobs[j.UID] = j
+		if q := v.queues[j.Spec.QueueName]; q != nil && pendingJob(j) {
+			if _, hasHold := held[j.UID]; !hasHold {
+				v.policy.Pending = append(v.policy.Pending, pendingView(j, q, now))
+			}
+		}
+	}
+	if !observeRunning {
+		return v, nil
+	}
+	for key, h := range snap.State.Holds {
+		j, q := v.jobs[key.JobUID], v.queues[h.Queue.Name]
+		if j == nil || !runnable(j) || q == nil || q.UID != h.Queue.UID || h.PermittedAt.IsZero() || !h.DrainStartedAt.IsZero() || h.Stop.Kind != "" {
+			continue
+		}
+		obs, err := s.attempts.ObserveRunning(ctx, key)
+		if errors.Is(err, execution.ErrUnauthorized) {
+			continue // an untrusted or replaced child is not a candidate
+		}
+		if err != nil {
+			return v, err
+		}
+		if obs.Reason != execution.ReasonWorkerRunning || obs.Job != h.NativeJob || obs.Pod != h.Pod {
+			continue
+		}
+		a := policy.RunningAttempt{Key: key, QueueUID: q.UID, Resources: h.Resources, StartedAt: obs.StartedAt,
+			EffectivePriority: h.EffectivePriority, CooldownUntil: h.CooldownUntil, HoldingResources: true, HasCheckpoint: hasCheckpoint(j, h)}
+		if r := h.Report; r.Seq > 0 {
+			a.Report = &policy.AttemptReport{Key: key, AcceptedAt: r.AcceptedAt, CheckpointCapable: r.CheckpointCapable,
+				ActiveTime: time.Duration(r.ActiveMillis) * time.Millisecond, CheckpointActiveTime: time.Duration(r.Checkpoint.ActiveMillis) * time.Millisecond, RestoreTime: time.Duration(r.RestoreMillis) * time.Millisecond}
+		}
+		v.policy.Running = append(v.policy.Running, a)
+	}
+	return v, nil
+}
+
+func hasCheckpoint(job *api.TrainingJob, h ledger.Hold) bool {
+	c := job.Status.LatestCheckpoint
+	return h.Report.Checkpoint.Sequence > 0 || c != nil && c.Sequence > 0 && c.Attempt > 0 && c.Attempt < h.Key.Number
+}
+
+func (s *Scheduler) resumeHeld(ctx context.Context, snap ledger.Snapshot, v namespaceView) error {
+	var problems error
+	for key, h := range snap.State.Holds {
+		j, q := v.jobs[key.JobUID], v.queues[h.Queue.Name]
+		if j == nil || !runnable(j) || q == nil || q.UID != h.Queue.UID || !h.DrainStartedAt.IsZero() || isStopVictim(snap.State.Decision, key) {
+			continue
+		}
+		if err := s.lifecycle.resume(ctx, j, h); err != nil {
+			problems = errors.Join(problems, err)
+		}
+	}
+	return problems
+}
+
+func pendingJob(j *api.TrainingJob) bool {
+	return runnable(j) && (j.Status.Phase == "" || j.Status.Phase == api.PhaseQueued) &&
+		(j.Status.Attempt == nil || j.Status.Attempt.DrainedAt != nil && j.Status.Attempt.Number < math.MaxInt64)
+}
+
+func pendingView(j *api.TrainingJob, q *api.TrainingQueue, now time.Time) policy.PendingJob {
+	return policy.PendingJob{UID: j.UID, QueueUID: q.UID, SubmittedAt: j.CreationTimestamp.Time,
+		QueuedDuration: queuedDuration(j, now), BasePriority: j.Spec.Priority, Resources: j.Spec.Resources}
+}
+
+func queuedDuration(j *api.TrainingJob, now time.Time) time.Duration {
+	wait := time.Duration(min(max(j.Status.QueuedMillis, 0), math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
+	var since time.Time
+	if j.Status.QueuedSince != nil {
+		since = j.Status.QueuedSince.Time
+	} else if j.Status.Attempt == nil {
+		since = j.CreationTimestamp.Time
+	}
+	if since.IsZero() || !now.After(since) {
+		return wait
+	}
+	return wait + min(now.Sub(since), time.Duration(math.MaxInt64)-wait)
+}
+
+func subtract(a, b api.Resources) api.Resources {
+	return api.Resources{CPUMilli: a.CPUMilli - b.CPUMilli, MemoryBytes: a.MemoryBytes - b.MemoryBytes, GPUs: a.GPUs - b.GPUs}
+}
+
+func isStopVictim(d *ledger.Decision, key ledger.AttemptKey) bool {
+	if d != nil && d.Phase == ledger.DecisionStop {
+		for _, v := range d.Victims {
+			if v.Key == key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) projectPending(ctx context.Context, v namespaceView, d, previous *ledger.Decision, reason string, now time.Time) error {
+	var problems error
+	for _, p := range v.policy.Pending {
+		j := v.jobs[p.UID]
+		q := v.queues[j.Spec.QueueName]
+		if d != nil && d.Incoming.Key.JobUID == p.UID && j.Generation == d.IncomingGeneration && q.UID == d.Queue.UID {
+			reason := "CheckpointGrace"
+			if d.Phase == ledger.DecisionStop {
+				reason = "WaitingForDrain"
+			}
+			problems = errors.Join(problems, s.projectDecision(ctx, j, q, d, reason, now))
+			continue
+		}
+		if previous != nil && previous.Incoming.Key.JobUID == p.UID {
+			continue // retain the just-recorded abort reason for this pass
+		}
+		before := j.Status.DeepCopy()
+		j.Status.Phase = api.PhaseQueued
+		j.Status.ObservedGeneration = j.Generation
+		j.Status.EffectivePriority = policy.EffectivePriority(p, q.Spec)
+		j.Status.QueueReason = reason
+		if reason != "" {
+			meta.SetStatusCondition(&j.Status.Conditions, metav1.Condition{Type: api.ConditionQueued, Status: metav1.ConditionTrue,
+				ObservedGeneration: j.Generation, Reason: reason, Message: "Waiting for schedulable capacity"})
+		}
+		if !reflect.DeepEqual(*before, j.Status) {
+			problems = errors.Join(problems, s.live.Status().Update(ctx, j))
+		}
+	}
+	return problems
+}
+
+func (s *Scheduler) projectQueues(ctx context.Context, snap ledger.Snapshot, v namespaceView) error {
+	if len(v.queues) == 0 {
+		return nil
+	}
+	var pods corev1.PodList
+	if len(snap.State.Holds) > 0 {
+		if err := s.live.List(ctx, &pods, client.InNamespace(s.attempts.Namespace()), client.MatchingLabels{ledger.ManagedLabel: "true"}); err != nil {
+			return err
+		}
+	}
+	queuesByJob := make(map[types.UID]types.UID, len(snap.State.Holds))
+	for _, h := range snap.State.Holds {
+		if h.NativeJob.UID != "" {
+			queuesByJob[h.NativeJob.UID] = h.Queue.UID
+		}
+	}
+	byQueue := make(map[types.UID][]corev1.Pod)
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		owner := metav1.GetControllerOfNoCopy(p)
+		if owner != nil && owner.APIVersion == batchv1.SchemeGroupVersion.String() && owner.Kind == "Job" {
+			if uid := queuesByJob[owner.UID]; uid != "" {
+				byQueue[uid] = append(byQueue[uid], *p)
+			}
+		}
+	}
+	var problems error
+	for _, q := range v.queues {
+		used, err := accounting.Occupied(byQueue[q.UID])
+		if err != nil {
+			problems = errors.Join(problems, err)
+			continue
+		}
+		reserved := v.reserved[q.UID]
+		if q.Status.ObservedGeneration != q.Generation || reserved != q.Status.Reserved || used != q.Status.Occupied {
+			q.Status.ObservedGeneration, q.Status.Reserved, q.Status.Occupied = q.Generation, reserved, used
+			problems = errors.Join(problems, s.live.Status().Update(ctx, q))
+		}
+	}
+	return problems
+}
