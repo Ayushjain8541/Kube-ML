@@ -8,7 +8,7 @@ ENVTEST_K8S_VERSION := 1.34.0
 CRD_DIR := config/crd/bases
 CHART_CRD_DIR := charts/kubeml/crds
 
-.PHONY: generate check-generated test-envtest
+.PHONY: generate check-generated test-envtest e2e
 
 generate: $(CONTROLLER_GEN)
 	$(CONTROLLER_GEN) object paths=./api/v1alpha1
@@ -27,6 +27,10 @@ check-generated: $(CONTROLLER_GEN)
 test-envtest: $(SETUP_ENVTEST)
 	@set -eu; KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) --bin-dir "$(BIN)" use -p path $(ENVTEST_K8S_VERSION))"; \
 	KUBEBUILDER_ASSETS="$$KUBEBUILDER_ASSETS" $(GO) test -count=1 -v $(PKG) -run '$(RUN)'
+
+export TEST NEGATIVE_CONTROL
+e2e:
+	GO="$(GO)" ./hack/e2e.sh
 
 $(CONTROLLER_GEN):
 	@mkdir -p $(BIN)

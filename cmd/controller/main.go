@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,8 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -163,6 +166,9 @@ func (r *namespaceLeader) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, nil
 	}
 	if r.scheduler == nil {
+		if err := requireReportAdmission(ctx, r.live, r.namespace); err != nil {
+			return ctrl.Result{}, err
+		}
 		// No write authority is created in the follower or in the cache.
 		store, err := ledger.OpenBoundStore(ctx, r.live, r.cfg, r.namespace)
 		if err != nil {
@@ -177,4 +183,28 @@ func (r *namespaceLeader) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		r.scheduler.SetMetrics(r.metrics)
 	}
 	return r.scheduler.Reconcile(ctx, req)
+}
+
+// An installed policy object does not prove the API endpoint enforces it.
+// Observe an intentional denial before opening any namespace write authority.
+// This is a check of the serving endpoint, not a fleet-wide HA cache barrier.
+func requireReportAdmission(ctx context.Context, c client.Client, namespace string) error {
+	digest := sha256.Sum256([]byte(namespace))
+	policy := fmt.Sprintf("kubeml-worker-report-%x", digest[:16])
+	cause := fmt.Sprintf("ValidatingAdmissionPolicy '%s' with binding '%s' denied request: kubeml-worker-report-readiness-v1", policy, policy)
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: ledger.DefaultName}}
+	err := c.Patch(ctx, cm, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"scheduling.kubeml.io/admission-probe":"true"}}}`)), client.DryRunAll)
+	if err == nil {
+		return errors.New("worker report admission policy not active: dry-run ledger patch was accepted")
+	}
+	var status *apierrors.StatusError
+	if apierrors.IsForbidden(err) && errors.As(err, &status) &&
+		status.ErrStatus.Details != nil && status.ErrStatus.Details.Name == ledger.DefaultName {
+		for _, detail := range status.ErrStatus.Details.Causes {
+			if detail.Message == cause {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("worker report admission policy not active: %w", err)
 }

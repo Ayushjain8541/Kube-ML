@@ -1,0 +1,80 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: '1.25.11'
+  PYTHON_VERSION: '3.11.13'
+  KUBECTL_VERSION: v1.34.0
+  HELM_VERSION: v3.19.0
+  KIND_VERSION: v0.30.0
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - uses: azure/setup-helm@v4.3.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - run: make check-generated
+      - run: helm lint charts/kubeml --set 'pool.nodeSelector.dedicated=kubeml'
+      - run: helm template contract charts/kubeml --include-crds --set 'pool.nodeSelector.dedicated=kubeml' >/dev/null
+      - run: make test-envtest PKG=./api/v1alpha1 RUN='^TestAPIServerValidation$'
+      - run: make test-envtest PKG=./internal/controller RUN='^Test(GraceRequiresMatchingCommit|GraceExpiry|PlacementTimeoutDrainsAndBacksOff|RecoveryExitReasonsAndRequiredRestore|ReportFinalizerCannotBlockForegroundRetirement|ManualSuspendNeedsCheckpoint|CancelAndDeleteDrain|SchedulerObservesDurablePreemptionOnce|SchedulerObservesRestoreReportOnce)$'
+      - run: go test -count=1 ./cmd/controller ./internal/{execution,cli,observability}
+  worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
+      - run: pip install './python[lora]' pytest==8.4.2
+      - run: pytest -q python/tests/{test_checkpoint,test_worker,test_torch_trainer,test_peft_trainer}.py
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+  kind:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [PreemptResume, RestartAndForcedExit, CorruptCheckpoint, Unschedulable, WorkerAccess, ManualLifecycle]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - uses: azure/setup-helm@v4.3.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: ${{ env.KUBECTL_VERSION }}
+      - run: go install sigs.k8s.io/kind@"$KIND_VERSION"
+      - run: make e2e TEST='^TestKind${{ matrix.case }}$'
+        env:
+          E2E_ARTIFACTS: ${{ runner.temp }}/kubeml-e2e
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kind-${{ matrix.case }}
+          path: |
+            ${{ runner.temp }}/kubeml-e2e/*.log
+            ${{ runner.temp }}/kubeml-e2e/TestKind*/*.log
+            ${{ runner.temp }}/kubeml-e2e/TestKind*/status.txt
+            ${{ runner.temp }}/kubeml-e2e/TestKind*/ledger-history.json
+            ${{ runner.temp }}/kubeml-e2e/TestKind*/manual-*.json
+            ${{ runner.temp }}/kubeml-e2e/TestKind*/high-*.json
+            ${{ runner.temp }}/kubeml-e2e/TestKind*/leader-metrics.txt
+          if-no-files-found: warn
+          retention-days: 7

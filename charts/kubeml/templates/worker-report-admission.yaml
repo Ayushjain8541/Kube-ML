@@ -1,0 +1,60 @@
+{{- $name := printf "kubeml-worker-report-%s" (.Release.Namespace | sha256sum | trunc 32) -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]  # Includes PATCH and server-side apply.
+        resources: ["configmaps"]
+        scope: Namespaced
+  matchConditions:
+    # Use the existing, immutable name and authenticated identity, not labels
+    # on the new object. Controller updates match only the dry-run readiness
+    # probe on its ledger, never the controller's ordinary writes.
+    - name: worker-or-controller-probe
+      expression: >-
+        (oldObject.metadata.name == 'kubeml-ledger' && has(request.dryRun) && request.dryRun &&
+          request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':kubeml-controller') ||
+        (oldObject.metadata.name.matches('^km-[0-9a-f]{32}-[1-9][0-9]*-report$') &&
+          request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':' +
+            oldObject.metadata.name.substring(0, size(oldObject.metadata.name) - size('-report')))
+  validations:
+    - expression: >-
+        oldObject.metadata.name != 'kubeml-ledger' ||
+        !has(object.metadata.annotations) ||
+        !('scheduling.kubeml.io/admission-probe' in object.metadata.annotations)
+      reason: Forbidden
+      message: kubeml-worker-report-readiness-v1
+    # resourceVersion and managedFields are maintained by the API server.
+    - expression: >-
+        oldObject.metadata.name == 'kubeml-ledger' ||
+        (
+        object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
+        object.metadata.?finalizers == oldObject.metadata.?finalizers &&
+        object.metadata.?labels == oldObject.metadata.?labels &&
+        object.metadata.?annotations == oldObject.metadata.?annotations &&
+        object.metadata.?generateName == oldObject.metadata.?generateName &&
+        object.metadata.?deletionTimestamp == oldObject.metadata.?deletionTimestamp &&
+        object.metadata.?deletionGracePeriodSeconds == oldObject.metadata.?deletionGracePeriodSeconds &&
+        object.?immutable == oldObject.?immutable &&
+        object.?binaryData == oldObject.?binaryData
+        )
+      reason: Forbidden
+      message: KubeML attempt workers may change only report data
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
