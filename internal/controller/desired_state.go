@@ -201,10 +201,16 @@ func (d DesiredState) suspend(ctx context.Context, snap ledger.Snapshot, job *ap
 		if err != nil {
 			return true, 0, err
 		}
+		acknowledged := corroboratesAck(sample, h.Report, m.ID, m.Deadline)
+		if acknowledged {
+			if err := d.confirmSuspendIntent(ctx, h, m.Generation); err != nil {
+				return true, 0, err
+			}
+		}
 		now = s.now().UTC()
-		if corroboratesAck(sample, h.Report, m.ID, m.Deadline) && now.Before(m.Deadline) {
-			// Parent intent was reread before the joint report/control snapshot;
-			// this epoch/RV CAS is the only authorization to start the drain.
+		if acknowledged && now.Before(m.Deadline) {
+			// The final live parent observation follows corroboration; the
+			// ledger CAS separately fences the attempt, outcome, and writer.
 			return true, 0, d.stageDrain(ctx, snap, job, h, suspendedOutcome(), now)
 		}
 		if !now.Before(m.Deadline) {
@@ -254,6 +260,18 @@ func (d DesiredState) syncRequest(ctx context.Context, key ledger.AttemptKey, no
 		return nil
 	}
 	return err
+}
+
+func (d DesiredState) confirmSuspendIntent(ctx context.Context, h ledger.Hold, generation int64) error {
+	var live api.TrainingJob
+	if err := d.scheduler.live.Get(ctx, client.ObjectKey{Namespace: d.scheduler.attempts.Namespace(), Name: h.JobName}, &live); err != nil {
+		return changedSubject(err)
+	}
+	if live.UID != h.Key.JobUID || live.Generation != generation || live.Spec.DesiredState != api.DesiredStateSuspend ||
+		!live.DeletionTimestamp.IsZero() || terminalJob(&live) {
+		return ledger.ErrConflict // retry with the current intent, not the acknowledged request
+	}
+	return nil
 }
 
 func (d DesiredState) confirmParent(ctx context.Context, expected *api.TrainingJob, h ledger.Hold) error {
@@ -336,13 +354,7 @@ func (d DesiredState) drain(ctx context.Context, job *api.TrainingJob, h ledger.
 			return err
 		}
 		before := job.Status.DeepCopy()
-		reason, message := "DrainUnconfirmed", "Waiting for termination proof for the held attempt"
-		if err != nil {
-			reason, message = "NativeCleanupError", "Native attempt cleanup could not be confirmed"
-		} else if stopped.Proof.Kind != "" {
-			reason, message = "NativeCleanupPending", "Stop proved; waiting for the native Job and its Pods to disappear"
-		}
-		setCondition(job, ConditionDrainPending, true, reason, message)
+		setDrainPending(job, stopped, err)
 		return errors.Join(err, d.writeStatus(ctx, job, before))
 	}
 	if err := s.lifecycle.RecordRetirement(ctx, h.Key); err != nil {
@@ -568,6 +580,16 @@ func setCondition(job *api.TrainingJob, condition string, active bool, reason, m
 		status = metav1.ConditionTrue
 	}
 	meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: condition, Status: status, ObservedGeneration: job.Generation, Reason: reason, Message: message})
+}
+
+func setDrainPending(job *api.TrainingJob, stopped execution.StopResult, err error) {
+	reason, message := "DrainUnconfirmed", "Waiting for termination proof for the held attempt"
+	if err != nil {
+		reason, message = "NativeCleanupError", "Native attempt cleanup could not be confirmed"
+	} else if stopped.Proof.Kind != "" {
+		reason, message = "NativeCleanupPending", "Stop proved; waiting for the native Job and its Pods to disappear"
+	}
+	setCondition(job, ConditionDrainPending, true, reason, message)
 }
 
 func outcomeMessage(reason string) string {

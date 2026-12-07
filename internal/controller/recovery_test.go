@@ -200,6 +200,9 @@ func TestBoundStartupTimeoutUsesCrashBudget(t *testing.T) {
 	f.finishNative(t)
 	f.reconcile(t)
 	f.expectPhase(t, api.PhaseQueued, "StartupTimeout")
+	if r := f.job.Status.Retry; r == nil || r.CrashRetries != 1 || r.PlacementRetries != 0 {
+		t.Fatalf("bound startup timeout spent the wrong retry budget: %+v", r)
+	}
 }
 
 func TestRecoveryExitReasonsAndRequiredRestore(t *testing.T) {

@@ -216,16 +216,16 @@ func (p Preemption) drain(ctx context.Context, d *ledger.Decision, h ledger.Hold
 		return ledger.ErrConflict
 	}
 	out, err := s.attempts.Stop(ctx, h.Key)
-	if err != nil {
+	if errors.Is(err, ledger.ErrConflict) || apierrors.IsConflict(err) {
 		return err
 	}
-	if !out.Stopped {
-		return s.projectVictim(ctx, d, h.Key, false)
+	if !out.Stopped || err != nil {
+		return errors.Join(err, s.projectVictim(ctx, d, h.Key, out, err))
 	}
 	if err := s.lifecycle.RecordRetirement(ctx, h.Key); err != nil {
 		return err
 	}
-	if err := s.projectVictim(ctx, d, h.Key, true); err != nil {
+	if err := s.projectVictim(ctx, d, h.Key, out, nil); err != nil {
 		return err
 	}
 	latest, err = s.lifecycle.snapshot(ctx)
@@ -237,7 +237,7 @@ func (p Preemption) drain(ctx context.Context, d *ledger.Decision, h ledger.Hold
 	return err
 }
 
-func (s *Scheduler) projectVictim(ctx context.Context, d *ledger.Decision, key ledger.AttemptKey, retired bool) error {
+func (s *Scheduler) projectVictim(ctx context.Context, d *ledger.Decision, key ledger.AttemptKey, stop execution.StopResult, cleanupErr error) error {
 	snap, err := s.lifecycle.snapshot(ctx)
 	if err != nil {
 		return err
@@ -250,17 +250,19 @@ func (s *Scheduler) projectVictim(ctx context.Context, d *ledger.Decision, key l
 	if err := s.live.Get(ctx, client.ObjectKey{Namespace: s.attempts.Namespace(), Name: h.JobName}, &job); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if job.UID != key.JobUID || !retired && !runnable(&job) {
+	cancelling := !job.DeletionTimestamp.IsZero() || job.Spec.DesiredState == api.DesiredStateCancel
+	if job.UID != key.JobUID || (!stop.Stopped && !cancelling && (cleanupErr != nil || !runnable(&job))) {
 		return nil
+	}
+	attempt := job.Status.Attempt
+	if attempt == nil || attempt.Number != key.Number || stop.Stopped && attempt.DrainedAt == nil {
+		return ledger.ErrConflict
 	}
 	before := job.Status.DeepCopy()
 	job.Status.ObservedGeneration = job.Generation
 	job.Status.LastDecision = decisionStatus(d)
-	if retired {
-		attempt := job.Status.Attempt
-		if attempt == nil || attempt.Number != h.Key.Number || attempt.DrainedAt == nil {
-			return ledger.ErrConflict
-		}
+	if stop.Stopped {
+		meta.RemoveStatusCondition(&job.Status.Conditions, ConditionDrainPending)
 		attempt.OutcomeReason = "Preempted"
 		until := ceilTime(h.RetiredAt.Add(time.Duration(d.CooldownSeconds)*time.Second), time.Second)
 		if d.CooldownSeconds > 0 && (job.Status.CooldownUntil == nil || job.Status.CooldownUntil.Time.Before(until)) {
@@ -280,7 +282,9 @@ func (s *Scheduler) projectVictim(ctx context.Context, d *ledger.Decision, key l
 			ObservedGeneration: job.Generation, Reason: "Drained", Message: "The worker is no longer executing"})
 		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: api.ConditionPreempting, Status: metav1.ConditionFalse,
 			ObservedGeneration: job.Generation, Reason: "Drained", Message: "Native attempt retired"})
-	} else if runnable(&job) {
+	} else if cancelling {
+		setDrainPending(&job, stop, cleanupErr)
+	} else {
 		job.Status.Phase = api.PhasePreempting
 		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: api.ConditionPreempting, Status: metav1.ConditionTrue,
 			ObservedGeneration: job.Generation, Reason: "StopAuthorized", Message: "Waiting for verified execution stop and retirement"})
@@ -288,8 +292,12 @@ func (s *Scheduler) projectVictim(ctx context.Context, d *ledger.Decision, key l
 	if reflect.DeepEqual(*before, job.Status) {
 		return nil
 	}
-	if _, err := s.lifecycle.snapshot(ctx); err != nil {
+	latest, err := s.lifecycle.snapshot(ctx)
+	if err != nil {
 		return err
+	}
+	if latest.State.Holds[key] != h || !isStopVictim(latest.State.Decision, key) || latest.State.Decision.ID != d.ID {
+		return ledger.ErrConflict
 	}
 	// Status is a UID/RV CAS too; never project to a replaced or newly
 	// terminal parent based on this observation.
