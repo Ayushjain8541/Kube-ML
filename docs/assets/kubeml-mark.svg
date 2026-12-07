@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 112" role="img" aria-labelledby="title">
+  <title id="title">KubeML checkpoint mark</title>
+  <rect x="5" y="5" width="102" height="102" rx="25" fill="#10253b" stroke="#35566b" stroke-width="2"/>
+  <path d="M26 40 54 25l28 15-28 15-28-15Z" fill="#e6f5ff" stroke="#e6f5ff" stroke-linejoin="round" stroke-width="3"/>
+  <path d="m26 53 28 15 28-15M26 66l28 15 17-9" fill="none" stroke="#79a7bd" stroke-linecap="round" stroke-linejoin="round" stroke-width="4"/>
+  <circle cx="79" cy="78" r="17" fill="#55e4b3" stroke="#10253b" stroke-width="4"/>
+  <path d="m71.5 78 5 5 10-10" fill="none" stroke="#10253b" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5"/>
+</svg>
