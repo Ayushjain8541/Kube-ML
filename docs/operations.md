@@ -45,7 +45,7 @@ Native image staging uses digest-pinned OCI base indexes and records them in `BU
 
 A maintainer can run the GitHub **Release** workflow without selecting `publish`; it stages native `linux/amd64` and `linux/arm64` artifacts without registry write permission. Publishing requires `publish: true` on a protected version tag with successful CI and fully verified evidence. Configure the `release` environment with an independent reviewer and protect version tags against changes and deletion.
 
-The publish job first uploads uniquely named prerelease references. It checks that both image architectures and the chart are readable without credentials before writing final version tags, then verifies the final artifacts before creating the GitHub release. First-time GHCR packages may be private. If the anonymous check fails, make the intended packages public and rerun; do not announce the release or overwrite an existing published version. Failed attempts can leave prerelease references. Promotion across packages is not an atomic registry operation.
+The publish job first uploads uniquely named prerelease references. It checks that both image architectures and the chart are readable without credentials, and inspects every final destination before writing any numbered tag. Retries reuse identical public artifacts and stop on any conflict; they never deliberately replace a published version. If first-time GHCR packages are private, make the intended packages public and rerun. A conflicting artifact requires the original staged inputs or a new release version. Failed attempts can leave prerelease references. Promotion is not atomic across packages, so restrict registry writes to the release workflow.
 
 ### Lost node and fencing
 

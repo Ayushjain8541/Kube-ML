@@ -151,6 +151,25 @@ jobs:
           anonymous() {
             DOCKER_CONFIG="$scratch/anonymous" HELM_REGISTRY_CONFIG="$scratch/anonymous/helm.json" "$@"
           }
+          registry_digest() {
+            local repo=${1#ghcr.io/} ref=$2 token status digest
+            token=$(curl -fsSG --max-time 30 https://ghcr.io/token \
+              --data-urlencode service=ghcr.io --data-urlencode "scope=repository:$repo:pull" |
+              jq -er '.token') || return
+            status=$(curl -sS --max-time 30 --head --dump-header "$scratch/manifest.headers" \
+              --output /dev/null --write-out '%{http_code}' \
+              --header "Authorization: Bearer $token" \
+              --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/$repo/manifests/$ref") || return
+            case $status in
+              404) return 0 ;;
+              200)
+                digest=$(awk 'tolower($1) == "docker-content-digest:" { sub(/\r$/, "", $2); print $2 }' "$scratch/manifest.headers")
+                if [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]; then printf '%s\n' "$digest"; return 0; fi ;;
+            esac
+            printf 'Cannot verify GHCR tag %s:%s (HTTP %s)\n' "$repo" "$ref" "$status" >&2
+            return 1
+          }
           for arch in amd64 arm64; do
             (cd "staged/staged-$arch"; sha256sum -c SHA256SUMS; [[ $(<SOURCE-REVISION) == "$GITHUB_SHA" ]])
           done
@@ -158,7 +177,7 @@ jobs:
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           printf '%s' "$REGISTRY_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           candidate="$VERSION-rc.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
-          declare -A refs manifests
+          declare -A refs manifests indexes
           for component in controller pytorch lora; do
             repo=ghcr.io/ayushjain8541/kube-ml-$component
             for arch in amd64 arm64; do
@@ -187,13 +206,16 @@ jobs:
           anonymous helm pull "$chart_registry/kubeml" --version "$candidate" --destination "$scratch/anonymous"
           cmp "$scratch/anonymous/kubeml-$candidate.tgz" "$scratch/chart/kubeml-$candidate.tgz"
 
-          # Only now write the final version tags, from the already verified digests.
+          # Validate candidates and all final destinations before the first numbered write.
           index_digests='{}'
           for component in controller pytorch lora; do
             repo=ghcr.io/ayushjain8541/kube-ml-$component
-            docker buildx imagetools create --tag "$repo:$VERSION" \
+            docker buildx imagetools create --tag "$repo:$candidate" \
               "${refs[$component-amd64]}" "${refs[$component-arm64]}"
-            index=$(anonymous docker buildx imagetools inspect --raw "$repo:$VERSION")
+            expected=$(registry_digest "$repo" "$candidate")
+            [[ -n $expected ]]
+            indexes["$component"]=$expected
+            index=$(anonymous docker buildx imagetools inspect --raw "$repo@$expected")
             jq -e --arg amd64 "${manifests[$component-amd64]}" --arg arm64 "${manifests[$component-arm64]}" '
                 [.manifests[] | select(.platform.os == "linux") | [.platform.architecture, .digest]]
                 | sort == [["amd64", $amd64], ["arm64", $arm64]]
@@ -202,8 +224,32 @@ jobs:
             index_digests=$(jq -ce --arg component "$component" --arg hash "$index_hash" \
               --arg amd64 "${manifests[$component-amd64]}" --arg arm64 "${manifests[$component-arm64]}" \
               '.[$component] = {hash:$hash, amd64:$amd64, arm64:$arm64}' <<< "$index_digests")
+            current=$(registry_digest "$repo" "$VERSION")
+            if [[ -n $current && $current != "$expected" ]]; then
+              echo "Refusing to replace $repo:$VERSION (expected $expected, found $current)" >&2
+              exit 1
+            fi
           done
-          helm push "$chart" "$chart_registry"
+          chart_repo="${chart_registry#oci://}/kubeml"
+          chart_tag=$(registry_digest "$chart_repo" "$VERSION")
+          if [[ -n $chart_tag ]]; then
+            anonymous helm pull "$chart_registry/kubeml" --version "$VERSION" --destination "$scratch/anonymous"
+            cmp "$scratch/anonymous/kubeml-$VERSION.tgz" "$chart"
+          fi
+
+          for component in controller pytorch lora; do
+            repo=ghcr.io/ayushjain8541/kube-ml-$component
+            expected=${indexes[$component]}
+            current=$(registry_digest "$repo" "$VERSION")
+            if [[ -z $current ]]; then
+              docker buildx imagetools create --tag "$repo:$VERSION" "$repo@$expected"
+              current=$(registry_digest "$repo" "$VERSION")
+            fi
+            [[ $current == "$expected" ]]
+          done
+          current=$(registry_digest "$chart_repo" "$VERSION")
+          [[ $current == "$chart_tag" ]]
+          if [[ -z $chart_tag ]]; then helm push "$chart" "$chart_registry"; fi
           printf 'index_digests=%s\n' "$index_digests" >> "$GITHUB_OUTPUT"
 
   publish-release:
