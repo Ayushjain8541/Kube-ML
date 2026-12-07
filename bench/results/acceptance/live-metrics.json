@@ -1,0 +1,32 @@
+{
+  "decisions": [
+    {
+      "metric": {
+        "__name__": "kubeml_decisions_total",
+        "instance": "127.0.0.1:18080",
+        "job": "kubeml-demo",
+        "policy": "CheckpointAware",
+        "queue": "checkpoint-aware",
+        "reason": "PreemptionRequired"
+      },
+      "value": [
+        1796651649.651,
+        "1"
+      ]
+    }
+  ],
+  "recoveries": [
+    {
+      "metric": {
+        "__name__": "kubeml_recovery_duration_seconds_count",
+        "instance": "127.0.0.1:18080",
+        "job": "kubeml-demo",
+        "queue": "checkpoint-aware"
+      },
+      "value": [
+        1796651649.655,
+        "1"
+      ]
+    }
+  ]
+}

@@ -43,6 +43,7 @@ jobs:
         env:
           HF_HUB_OFFLINE: '1'
           TRANSFORMERS_OFFLINE: '1'
+      - run: python -m pytest -q bench/test_metrics.py bench/test_replay.py bench/test_verify_results.py
   kind:
     runs-on: ubuntu-24.04
     timeout-minutes: 25

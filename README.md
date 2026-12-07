@@ -102,3 +102,4 @@ The CPU kind suite covers live preemption and resume, leader failover, corrupt-c
 
 - [Design](docs/specs/2026-12-06-checkpoint-aware-ml-scheduler-design.md) · [Implementation plan](docs/plans/2026-12-06-checkpoint-aware-ml-scheduler.md)
 - [Helm chart](charts/kubeml) · [Training examples](examples) · [Grafana dashboard](deploy/grafana/kubeml.json)
+- [API and CLI](docs/api.md) · [Cluster operations](docs/operations.md) · [Live CPU and Grafana walkthrough](docs/demo.md) · [Benchmark methodology](bench/README.md)

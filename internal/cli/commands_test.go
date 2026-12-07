@@ -34,6 +34,13 @@ func newCLIClient(t *testing.T, job *api.TrainingJob, funcs interceptor.Funcs) c
 	return b.Build()
 }
 
+func TestCLIVersionWorksWithoutKubeconfig(t *testing.T) {
+	var out, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"version"}, strings.NewReader(""), &out, &stderr, nil); code != 0 || out.String() != "devel\n" || stderr.Len() != 0 {
+		t.Fatalf("version: exit %d stdout %q stderr %q", code, &out, &stderr)
+	}
+}
+
 func TestCLIManualControls(t *testing.T) {
 	ctx := context.Background()
 	j := &api.TrainingJob{ObjectMeta: metav1.ObjectMeta{Namespace: "operator-ns", Name: "j"}, Spec: api.TrainingJobSpec{DesiredState: api.DesiredStateRun, QueueName: "q", Image: "worker", Command: []string{"train"}}, Status: api.TrainingJobStatus{Phase: api.PhaseRunning, ProgressStep: 31}}
