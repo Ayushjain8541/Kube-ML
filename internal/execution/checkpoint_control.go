@@ -33,6 +33,7 @@ type ReportSample struct {
 	ReportUID, ControlUID         types.UID
 	ReportVersion, ControlVersion string
 	Request                       *CheckpointRequest
+	MustRestore                   bool
 }
 
 func (a *Attempts) ReadReport(ctx context.Context, key ledger.AttemptKey) (ReportSample, error) {
@@ -201,6 +202,7 @@ func reportSample(h ledger.Hold, report, cm *corev1.ConfigMap) ReportSample {
 	ctl, err := readControl(cm, h.Key)
 	if err == nil && ctl.PermitPodUID == h.Pod.UID {
 		sample.ControlUID, sample.ControlVersion, sample.Request = cm.UID, cm.ResourceVersion, ctl.CheckpointRequest
+		sample.MustRestore = ctl.MustRestore
 	}
 	return sample
 }

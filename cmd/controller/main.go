@@ -26,7 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
-	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -35,6 +35,7 @@ import (
 	"kubeml.dev/scheduler/internal/controller"
 	"kubeml.dev/scheduler/internal/execution"
 	"kubeml.dev/scheduler/internal/ledger"
+	"kubeml.dev/scheduler/internal/observability"
 )
 
 const leaderElectionID = "kubeml-controller"
@@ -48,9 +49,15 @@ func main() {
 }
 
 func run() error {
-	metricsAddr := flag.String("metrics-bind-address", ":8080", "Address for the metrics endpoint")
+	metricsAddr := flag.String("metrics-bind-address", observability.LoopbackMetricsAddress, "Metrics address: loopback by default, 0 to disable, or :8080 with authenticated TLS")
+	metricsTLS := flag.String("metrics-tls-secret-dir", "", "Directory of the mounted metrics Secret (tls.crt, tls.key, ca.crt)")
 	healthAddr := flag.String("health-probe-bind-address", ":8081", "Address for the health and readiness endpoints")
 	flag.Parse()
+
+	metricsOpts, err := observability.MetricsServerOptions(*metricsAddr, *metricsTLS)
+	if err != nil {
+		return err
+	}
 
 	namespace := os.Getenv("POD_NAMESPACE")
 	if namespace == "" {
@@ -81,7 +88,7 @@ func run() error {
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                     scheme,
 		Cache:                      cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}},
-		Metrics:                    metricsserver.Options{BindAddress: *metricsAddr},
+		Metrics:                    metricsOpts,
 		HealthProbeBindAddress:     *healthAddr,
 		LeaderElection:             true,
 		LeaderElectionResourceLock: "leases",
@@ -95,7 +102,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err := registerScheduler(mgr, live, namespace, pool); err != nil {
+	schedulerMetrics, err := observability.Register(metrics.Registry)
+	if err != nil {
+		return err
+	}
+	if err := registerScheduler(mgr, live, namespace, pool, schedulerMetrics); err != nil {
 		return err
 	}
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
@@ -108,7 +119,7 @@ func run() error {
 	return mgr.Start(ctrl.SetupSignalHandler())
 }
 
-func registerScheduler(mgr ctrl.Manager, live client.Client, namespace string, pool execution.PoolConfig) error {
+func registerScheduler(mgr ctrl.Manager, live client.Client, namespace string, pool execution.PoolConfig, metrics *observability.Metrics) error {
 	key := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: namespace}}
 	enqueue := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 		if obj.GetNamespace() != namespace {
@@ -125,7 +136,7 @@ func registerScheduler(mgr ctrl.Manager, live client.Client, namespace string, p
 		return obj.GetLabels()[ledger.ManagedLabel] == "true"
 	}))
 	r := &namespaceLeader{live: live, cfg: mgr.GetConfig(), namespace: namespace, pool: pool,
-		identity: os.Getenv("HOSTNAME") + "/" + string(uuid.NewUUID())}
+		identity: os.Getenv("HOSTNAME") + "/" + string(uuid.NewUUID()), metrics: metrics}
 	// The manager cancels the controller on leadership loss and exits. A
 	// replacement manager gets a new reconciler and a fresh Store.
 	return ctrl.NewControllerManagedBy(mgr).Named("namespace-scheduler").
@@ -144,6 +155,7 @@ type namespaceLeader struct {
 	namespace, identity string
 	pool                execution.PoolConfig
 	scheduler           *controller.Scheduler
+	metrics             *observability.Metrics
 }
 
 func (r *namespaceLeader) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -162,6 +174,7 @@ func (r *namespaceLeader) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		}
 		attempts := execution.NewAttempts(r.live, store, r.namespace, snapshot.State.Epoch, r.pool)
 		r.scheduler = controller.NewScheduler(r.live, store, attempts, r.pool.Capacity, time.Now)
+		r.scheduler.SetMetrics(r.metrics)
 	}
 	return r.scheduler.Reconcile(ctx, req)
 }

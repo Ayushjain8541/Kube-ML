@@ -4,6 +4,12 @@ image:
   # Empty uses the chart's appVersion.
   tag: ""
   pullPolicy: IfNotPresent
+metrics:
+  # Default: pod-local HTTP on 127.0.0.1:8080 via authorized port-forward.
+  inCluster:
+    enabled: false
+    # Required when enabled. A same-namespace Secret: tls.crt, tls.key, ca.crt (client CA).
+    tlsSecretName: ""
 pool:
   capacity:
     cpuMilli: 4000

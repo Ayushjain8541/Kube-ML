@@ -29,6 +29,26 @@ spec:
     - jsonPath: .status.queueReason
       name: Reason
       type: string
+    - jsonPath: .status.effectivePriority
+      name: Priority
+      priority: 1
+      type: integer
+    - jsonPath: .status.progressStep
+      name: Progress
+      priority: 1
+      type: integer
+    - jsonPath: .status.latestCheckpoint.firstAcceptedAt
+      name: Checkpoint
+      priority: 1
+      type: date
+    - jsonPath: .status.lastDecision.reason
+      name: Decision
+      priority: 1
+      type: string
+    - jsonPath: .status.attempt.outcomeReason
+      name: Attempt Outcome
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date

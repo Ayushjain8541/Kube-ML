@@ -20,7 +20,7 @@ rules:
     verbs: ["get", "update"]
   - apiGroups: [""]
     resources: ["events"]
-    verbs: ["create", "patch"]
+    verbs: ["create"]
   - apiGroups: ["scheduling.kubeml.io"]
     resources: ["trainingjobs"]
     verbs: ["get", "list", "watch", "update", "patch"]

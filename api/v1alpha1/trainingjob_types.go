@@ -193,6 +193,11 @@ type TrainingJobStatus struct {
 // +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.spec.desiredState`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.queueReason`
+// +kubebuilder:printcolumn:name="Priority",type=integer,JSONPath=`.status.effectivePriority`,priority=1
+// +kubebuilder:printcolumn:name="Progress",type=integer,JSONPath=`.status.progressStep`,priority=1
+// +kubebuilder:printcolumn:name="Checkpoint",type=date,JSONPath=`.status.latestCheckpoint.firstAcceptedAt`,priority=1
+// +kubebuilder:printcolumn:name="Decision",type=string,JSONPath=`.status.lastDecision.reason`,priority=1
+// +kubebuilder:printcolumn:name="Attempt Outcome",type=string,JSONPath=`.status.attempt.outcomeReason`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type TrainingJob struct {
 	metav1.TypeMeta   `json:",inline"`

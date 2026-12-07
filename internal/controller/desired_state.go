@@ -545,7 +545,7 @@ func (d DesiredState) writeStatus(ctx context.Context, job *api.TrainingJob, bef
 	if _, err := d.scheduler.lifecycle.snapshot(ctx); err != nil {
 		return err
 	}
-	return d.scheduler.live.Status().Update(ctx, job)
+	return d.scheduler.lifecycle.updateStatus(ctx, job, before)
 }
 
 func noUndrainedAttempt(job *api.TrainingJob) bool {

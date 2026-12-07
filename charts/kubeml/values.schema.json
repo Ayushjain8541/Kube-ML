@@ -12,7 +12,7 @@
     }
   },
   "type": "object",
-  "required": ["replicaCount", "image", "pool"],
+  "required": ["replicaCount", "image", "pool", "metrics"],
   "properties": {
     "replicaCount": {"type": "integer", "minimum": 1, "maximum": 10},
     "image": {
@@ -22,6 +22,25 @@
         "repository": {"type": "string", "minLength": 1},
         "tag": {"type": "string"},
         "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inCluster"],
+      "properties": {
+        "inCluster": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "tlsSecretName"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "tlsSecretName": {"type": "string", "maxLength": 253, "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$"}
+          },
+          "if": {"properties": {"enabled": {"const": true}}},
+          "then": {"properties": {"tlsSecretName": {"minLength": 1}}},
+          "else": {"properties": {"tlsSecretName": {"maxLength": 0}}}
+        }
       }
     },
     "pool": {

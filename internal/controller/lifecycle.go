@@ -27,6 +27,7 @@ type Lifecycle struct {
 	store    *ledger.Store
 	attempts *execution.Attempts
 	pool     api.Resources
+	observer *observer
 }
 
 func NewLifecycle(live client.Client, store *ledger.Store, attempts *execution.Attempts, poolCapacity api.Resources) *Lifecycle {
@@ -34,12 +35,12 @@ func NewLifecycle(live client.Client, store *ledger.Store, attempts *execution.A
 }
 
 func (l *Lifecycle) Admit(ctx context.Context, submitted *api.TrainingJob) error {
-	return l.admitFrom(ctx, submitted, nil, ledger.Snapshot{}, time.Now().UTC())
+	return l.admitFrom(ctx, submitted, nil, ledger.Snapshot{}, time.Now().UTC(), policy.ReasonFits)
 }
 
 // admitFrom uses the exact snapshot that passed policy and projected-capacity
 // checks; it cannot substitute new queue or job inputs under that CAS token.
-func (l *Lifecycle) admitFrom(ctx context.Context, submitted *api.TrainingJob, plannedQueue *api.TrainingQueue, s ledger.Snapshot, now time.Time) error {
+func (l *Lifecycle) admitFrom(ctx context.Context, submitted *api.TrainingJob, plannedQueue *api.TrainingQueue, s ledger.Snapshot, now time.Time, reason string) error {
 	if submitted.Namespace != l.attempts.Namespace() {
 		return execution.ErrUnauthorized
 	}
@@ -111,6 +112,12 @@ func (l *Lifecycle) admitFrom(ctx context.Context, submitted *api.TrainingJob, p
 		}
 		if _, err := l.store.Reserve(ctx, s, h, queue.Spec.Budget, l.pool); err != nil {
 			return err
+		}
+		if l.observer != nil && reason != "" {
+			l.observer.metrics.Decision(queue.Name, queue.Spec.Policy, reason, false)
+			l.observer.emit(ctx, job.Namespace, job.Name, job.UID, "TrainingJob", fmt.Sprintf("attempt/%d/reserved", key.Number),
+				reason, corev1.EventTypeNormal, "Reserved capacity for the native attempt",
+				"queue", queue.Name, "policy", queue.Spec.Policy, "attempt", key.Number, "effectivePriority", h.EffectivePriority)
 		}
 	}
 	return l.resume(ctx, &job, h)
@@ -236,7 +243,7 @@ func (l *Lifecycle) mirror(ctx context.Context, old *api.TrainingJob, h ledger.H
 	if reflect.DeepEqual(*before, job.Status) {
 		return nil
 	}
-	return l.live.Status().Update(ctx, &job)
+	return l.updateStatus(ctx, &job, before)
 }
 
 func mirrorAttempt(job *api.TrainingJob, h ledger.Hold) error {

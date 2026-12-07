@@ -1,13 +1,17 @@
+{{- if .Values.metrics.inCluster.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
   name: kubeml-metrics
   namespace: {{ .Release.Namespace | quote }}
 spec:
+  type: ClusterIP
   selector:
     app.kubernetes.io/name: kubeml-controller
     app.kubernetes.io/instance: {{ .Release.Name | quote }}
   ports:
     - name: metrics
       port: 8080
+      appProtocol: https
       targetPort: metrics
+{{- end }}

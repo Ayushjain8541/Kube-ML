@@ -95,6 +95,13 @@ func acceptParsed(current ReportState, w wireReport, receivedAt time.Time) (Repo
 // freshly timestamped copy of whatever the old worker last wrote.
 func (s *Scheduler) ingestTelemetry(ctx context.Context, snap ledger.Snapshot) (ledger.Snapshot, error) {
 	changed := false
+	type observation struct {
+		queue                      string
+		checkpoint, restore        bool
+		writeMillis, restoreMillis int64
+	}
+	var observations []observation
+	o := s.lifecycle.observer
 	for key, hold := range snap.State.Holds {
 		if hold.PermittedAt.IsZero() || !hold.DrainStartedAt.IsZero() || isStopVictim(snap.State.Decision, key) {
 			continue
@@ -133,12 +140,32 @@ func (s *Scheduler) ingestTelemetry(ctx context.Context, snap ledger.Snapshot) (
 				}
 			}
 		}
+		if o != nil {
+			checkpoint := next.Checkpoint.Sequence > hold.Report.Checkpoint.Sequence
+			// Sequence zero is the controller bootstrap, not a worker report.
+			// A verified restore-required control also identifies sub-ms restores.
+			restore := hold.Report.Seq == 0 && (next.RestoreMillis > 0 || sample.MustRestore)
+			if checkpoint || restore {
+				observations = append(observations, observation{hold.Queue.Name, checkpoint, restore, next.Checkpoint.WriteMillis, next.RestoreMillis})
+			}
+		}
 		hold.Report = next
 		snap.State.Holds[key] = hold
 		changed = true
 	}
 	if changed {
-		return s.store.Update(ctx, snap, snap.State)
+		next, err := s.store.Update(ctx, snap, snap.State)
+		if err == nil {
+			for _, x := range observations {
+				if x.checkpoint {
+					o.metrics.Checkpoint(x.queue, x.writeMillis)
+				}
+				if x.restore {
+					o.metrics.Recovery(x.queue, x.restoreMillis)
+				}
+			}
+		}
+		return next, err
 	}
 	return snap, nil
 }

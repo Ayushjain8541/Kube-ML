@@ -162,6 +162,8 @@ type Decision struct {
 	Policy          api.Policy               `json:"policy"`
 	Cost            api.SchedulingCostStatus `json:"cost"`
 	CostFallback    bool                     `json:"costFallback,omitempty"`
+	// StartedAt anchors grace metrics across leaders. Older ledgers may omit it.
+	StartedAt time.Time `json:"startedAt,omitzero"`
 }
 
 type State struct {
@@ -270,6 +272,7 @@ func validate(s State) error {
 	}
 	if d := s.Decision; d != nil {
 		if strings.TrimSpace(d.ID) == "" || strings.TrimSpace(d.Reason) == "" || d.Deadline.IsZero() ||
+			(!d.StartedAt.IsZero() && d.StartedAt.After(d.Deadline)) ||
 			(d.Phase != DecisionGrace && d.Phase != DecisionStop) || !validAttempt(d.Incoming) || !d.Queue.valid() ||
 			d.IncomingGeneration <= 0 || d.QueueGeneration <= 0 || d.CooldownSeconds < 0 ||
 			(d.Policy != api.PolicyPriorityOnly && d.Policy != api.PolicyCheckpointAware) ||

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"kubeml.dev/scheduler/internal/ledger"
 	"kubeml.dev/scheduler/internal/policy"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -90,6 +92,11 @@ func (p Preemption) Advance(ctx context.Context, snap ledger.Snapshot, now time.
 		if _, err := s.store.Update(ctx, snap, snap.State); err != nil {
 			return 0, err
 		}
+		message := "Preemption stop authorized; waiting for verified retirement of the victims"
+		if expired && d.Expiry == api.GraceExpiryUseLastCommitted {
+			message = "Preemption stop authorized using last committed checkpoints after grace expired; waiting for verified retirement"
+		}
+		s.observeGrace(ctx, d, now, "StopAuthorized", corev1.EventTypeNormal, message)
 		return time.Millisecond, s.projectDecision(ctx, job, queue, &next, "WaitingForDrain", now)
 	}
 	if expired || d.Expiry == "" {
@@ -172,6 +179,7 @@ func (p Preemption) abort(ctx context.Context, snap ledger.Snapshot, job *api.Tr
 	if _, err := s.store.Update(ctx, snap, snap.State); err != nil {
 		return err
 	}
+	s.observeGrace(ctx, d, s.now().UTC(), reason, corev1.EventTypeWarning, "Preemption grace ended without authorizing stop")
 	var problems error
 	for _, victim := range d.Victims {
 		if err := s.attempts.RemoveStaleAutomaticRequest(ctx, victim.Key); err != nil && !errors.Is(err, execution.ErrUnauthorized) {
@@ -301,14 +309,14 @@ func (s *Scheduler) projectVictim(ctx context.Context, d *ledger.Decision, key l
 	}
 	// Status is a UID/RV CAS too; never project to a replaced or newly
 	// terminal parent based on this observation.
-	return s.live.Status().Update(ctx, &job)
+	return s.lifecycle.updateStatus(ctx, &job, before)
 }
 
 func (s *Scheduler) propose(ctx context.Context, snap ledger.Snapshot, v namespaceView, choice policy.Decision, now time.Time) error {
 	j := v.jobs[choice.IncomingUID]
 	q := v.queues[j.Spec.QueueName]
 	d := &ledger.Decision{ID: execution.AutomaticRequestPrefix + string(uuid.NewUUID()), Incoming: ledger.AttemptIdentity{Key: nextAttempt(j), JobName: j.Name},
-		Phase: ledger.DecisionGrace, Deadline: now.Add(time.Duration(q.Spec.GraceSeconds) * time.Second).UTC(), Reason: choice.Reason,
+		Phase: ledger.DecisionGrace, StartedAt: now, Deadline: now.Add(time.Duration(q.Spec.GraceSeconds) * time.Second).UTC(), Reason: choice.Reason,
 		Queue: ledger.ObjectIdentity{Name: q.Name, UID: q.UID}, IncomingGeneration: j.Generation, QueueGeneration: q.Generation,
 		Policy: q.Spec.Policy, CooldownSeconds: q.Spec.CooldownSeconds, CostFallback: choice.Loss.UsedFallback,
 		Cost:    api.SchedulingCostStatus{CPUMilliCoreSeconds: costMillis(choice.Loss.CPUCoreSeconds), GPUMilliseconds: costMillis(choice.Loss.GPUSeconds)},
@@ -324,6 +332,13 @@ func (s *Scheduler) propose(ctx context.Context, snap ledger.Snapshot, v namespa
 	snap.State.Decision = d
 	if _, err := s.store.Update(ctx, snap, snap.State); err != nil {
 		return err
+	}
+	if o := s.lifecycle.observer; o != nil {
+		o.metrics.Decision(q.Name, d.Policy, d.Reason, d.CostFallback)
+		s.emitDecision(ctx, d, "proposed", d.Reason, corev1.EventTypeNormal, fmt.Sprintf(
+			"Entered checkpoint grace for %d victim attempts (%s, estimated cost %d millicore-seconds and %d GPU-milliseconds, telemetry fallback=%t, effective priority=%d)",
+			len(d.Victims), d.Policy, d.Cost.CPUMilliCoreSeconds, d.Cost.GPUMilliseconds, d.CostFallback,
+			policy.EffectivePriority(pendingView(j, q, now), q.Spec)))
 	}
 	return s.projectDecision(ctx, j, q, d, "CheckpointGrace", now)
 }
@@ -435,7 +450,8 @@ func (s *Scheduler) completeStop(ctx context.Context, snap ledger.Snapshot, v na
 	d := snap.State.Decision
 	if j, q := v.incoming(d); j != nil && accounting.Fits(j.Spec.Resources, v.policy.PoolFree) &&
 		accounting.Fits(j.Spec.Resources, subtract(q.Spec.Budget, v.reserved[q.UID])) {
-		if err := s.lifecycle.admitFrom(ctx, j, q, snap, now); err != nil {
+		// The proposal counted this decision; completing its admission is not another choice.
+		if err := s.lifecycle.admitFrom(ctx, j, q, snap, now, ""); err != nil {
 			return err
 		}
 	}
@@ -448,5 +464,8 @@ func (s *Scheduler) completeStop(ctx context.Context, snap ledger.Snapshot, v na
 	}
 	latest.State.Decision = nil
 	_, err = s.store.Update(ctx, latest, latest.State)
+	if err == nil {
+		s.emitDecision(ctx, d, "completed", "VictimsDrained", corev1.EventTypeNormal, "All victims of the preemption decision have retired and their holds were released")
+	}
 	return err
 }

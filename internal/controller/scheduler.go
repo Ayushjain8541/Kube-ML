@@ -11,6 +11,7 @@ import (
 	"kubeml.dev/scheduler/internal/accounting"
 	"kubeml.dev/scheduler/internal/execution"
 	"kubeml.dev/scheduler/internal/ledger"
+	"kubeml.dev/scheduler/internal/observability"
 	"kubeml.dev/scheduler/internal/policy"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -114,12 +115,12 @@ func (s *Scheduler) reconcile(ctx context.Context) (ctrl.Result, error) {
 		if len(choice.Victims) != 0 {
 			err = s.propose(ctx, snap, v, choice, now)
 		} else {
-			err = s.lifecycle.admitFrom(ctx, job, q, snap, now)
+			err = s.lifecycle.admitFrom(ctx, job, q, snap, now, choice.Reason)
 		}
 		return ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, err, s.resumeHeld(ctx, snap, v),
 			s.projectPending(ctx, v, in, d, previous, choice.IncomingUID, now))
 	}
-	return result, errors.Join(problems, s.resumeHeld(ctx, snap, v), s.projectPending(ctx, v, in, d, previous, "", now), s.projectQueues(ctx, snap, v))
+	return result, errors.Join(problems, s.resumeHeld(ctx, snap, v), s.projectPending(ctx, v, in, d, previous, "", now), s.projectQueues(ctx, snap, v, now))
 }
 
 type namespaceView struct {
@@ -128,6 +129,7 @@ type namespaceView struct {
 	missingQueue []*api.TrainingJob
 	queues       map[string]*api.TrainingQueue
 	reserved     map[types.UID]api.Resources
+	held         map[types.UID]ledger.AttemptKey
 }
 
 func (s *Scheduler) view(ctx context.Context, snap ledger.Snapshot, now time.Time, observeRunning bool) (namespaceView, error) {
@@ -164,10 +166,10 @@ func (s *Scheduler) subjects(ctx context.Context) (namespaceView, error) {
 
 func (s *Scheduler) viewFrom(ctx context.Context, snap ledger.Snapshot, now time.Time, observeRunning bool, v namespaceView) (namespaceView, error) {
 	v.reserved = make(map[types.UID]api.Resources, len(v.queues))
-	held := make(map[types.UID]struct{}, len(snap.State.Holds))
+	v.held = make(map[types.UID]ledger.AttemptKey, len(snap.State.Holds))
 	var poolUsed api.Resources
 	for key, h := range snap.State.Holds {
-		held[key.JobUID] = struct{}{}
+		v.held[key.JobUID] = key
 		// Ledger decoding proves the total across all holds fits in int64.
 		poolUsed, _ = accounting.Add(poolUsed, h.Resources)
 		v.reserved[h.Queue.UID], _ = accounting.Add(v.reserved[h.Queue.UID], h.Resources)
@@ -177,7 +179,7 @@ func (s *Scheduler) viewFrom(ctx context.Context, snap ledger.Snapshot, now time
 		v.policy.Queues = append(v.policy.Queues, policy.QueueView{UID: q.UID, Spec: q.Spec, Free: subtract(q.Spec.Budget, v.reserved[q.UID])})
 	}
 	for _, j := range v.jobs {
-		if _, hasHold := held[j.UID]; hasHold || !pendingJob(j) || !retryEligible(j, now) {
+		if _, hasHold := v.held[j.UID]; hasHold || !pendingJob(j) || !retryEligible(j, now) {
 			continue
 		}
 		if q := v.queues[j.Spec.QueueName]; q != nil {
@@ -322,11 +324,22 @@ func (s *Scheduler) projectWaiting(ctx context.Context, j *api.TrainingJob, prio
 	if reflect.DeepEqual(*before, j.Status) {
 		return nil
 	}
-	return s.live.Status().Update(ctx, j)
+	return s.lifecycle.updateStatus(ctx, j, before)
 }
 
-func (s *Scheduler) projectQueues(ctx context.Context, snap ledger.Snapshot, v namespaceView) error {
+func (s *Scheduler) projectQueues(ctx context.Context, snap ledger.Snapshot, v namespaceView, now time.Time) error {
+	o := s.lifecycle.observer
+	if o != nil {
+		over := !accounting.Fits(api.Resources{}, v.policy.PoolFree)
+		if over && !o.poolOverBudget {
+			o.metrics.BudgetViolation("PoolBudget")
+		}
+		o.poolOverBudget = over
+	}
 	if len(v.queues) == 0 {
+		if o != nil {
+			o.metrics.SetQueues(nil)
+		}
 		return nil
 	}
 	var pods corev1.PodList
@@ -351,18 +364,53 @@ func (s *Scheduler) projectQueues(ctx context.Context, snap ledger.Snapshot, v n
 			}
 		}
 	}
+	var samples map[string]observability.QueueSample
+	if o != nil {
+		samples = s.queueSamples(snap, v, now)
+	}
 	var problems error
 	for _, q := range v.queues {
 		used, err := accounting.Occupied(byQueue[q.UID])
 		if err != nil {
 			problems = errors.Join(problems, err)
+			delete(samples, q.Name)
 			continue
 		}
 		reserved := v.reserved[q.UID]
-		if q.Status.ObservedGeneration != q.Generation || reserved != q.Status.Reserved || used != q.Status.Occupied {
-			q.Status.ObservedGeneration, q.Status.Reserved, q.Status.Occupied = q.Generation, reserved, used
-			problems = errors.Join(problems, s.live.Status().Update(ctx, q))
+		const budgetCondition = "BudgetExceeded"
+		old := meta.FindStatusCondition(q.Status.Conditions, budgetCondition)
+		wasOver := old != nil && old.Status == metav1.ConditionTrue
+		over := !accounting.Fits(reserved, q.Spec.Budget)
+		changed := false
+		const overMessage = "Existing reservations exceed the current queue cap; new admissions are blocked"
+		if over {
+			changed = meta.SetStatusCondition(&q.Status.Conditions, metav1.Condition{Type: budgetCondition,
+				Status: metav1.ConditionTrue, ObservedGeneration: q.Generation, Reason: "QueueBudgetExceeded", Message: overMessage})
+		} else {
+			changed = meta.RemoveStatusCondition(&q.Status.Conditions, budgetCondition)
 		}
+		if changed || q.Status.ObservedGeneration != q.Generation || reserved != q.Status.Reserved || used != q.Status.Occupied {
+			q.Status.ObservedGeneration, q.Status.Reserved, q.Status.Occupied = q.Generation, reserved, used
+			err := s.live.Status().Update(ctx, q)
+			problems = errors.Join(problems, err)
+			if o != nil && err == nil && over != wasOver {
+				reason, kind, message := "QueueBudgetRestored", corev1.EventTypeNormal, "Reservations are within the current queue cap"
+				if over {
+					o.metrics.BudgetViolation("QueueBudget")
+					reason, kind, message = "QueueBudgetExceeded", corev1.EventTypeWarning, overMessage
+				}
+				o.emit(ctx, q.Namespace, q.Name, q.UID, "TrainingQueue", "status/"+q.ResourceVersion+"/budget", reason, kind, message,
+					"reserved", reserved, "occupied", used, "budget", q.Spec.Budget)
+			}
+		}
+		if o != nil {
+			sample := samples[q.Name]
+			sample.Reserved, sample.Occupied = reserved, used
+			samples[q.Name] = sample
+		}
+	}
+	if o != nil {
+		o.metrics.SetQueues(samples)
 	}
 	return problems
 }
