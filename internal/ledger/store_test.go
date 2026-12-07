@@ -412,6 +412,26 @@ func TestReservationUpdateCannotAddHold(t *testing.T) {
 	onlyHold(t, got, first)
 }
 
+func TestReservationDirectDecisionIsDurableAndImmutable(t *testing.T) {
+	ctx, store, _ := fixture(t)
+	start := epoch(t, ctx, store, "leader")
+	h := hold("first", "a", "a-uid", 1500)
+	h.Direct = ledger.DirectAdmission{Policy: api.PolicyPriorityOnly, Reason: "PreemptionRequired"}
+	_, err := store.Reserve(ctx, start, h, capCPU(2000), capCPU(2000))
+	isError(t, err, ledger.ErrInvalidState)
+	h.Direct.Reason = "Backfill"
+	_, err = store.Reserve(ctx, start, h, capCPU(2000), capCPU(2000))
+	ok(t, err)
+	persisted, err := store.Load(ctx)
+	ok(t, err)
+	onlyHold(t, persisted, h)
+	next := persisted.State
+	changed := h
+	changed.Direct.Reason = "Fits"
+	next.Holds = map[ledger.AttemptKey]ledger.Hold{h.Key: changed}
+	isError(t, updateErr(ctx, store, persisted, next), ledger.ErrInvalidState)
+}
+
 func TestLedgerBootstrapRequiresPrecreatedEmptyLedgerAndNoExecutions(t *testing.T) {
 	ctx, store, cm := fixture(t)
 	withoutToken, err := ledger.NewStore(config, cm.Namespace, cm.Name, cm.UID, "")

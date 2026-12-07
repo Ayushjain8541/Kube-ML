@@ -84,6 +84,13 @@ type ManualCheckpoint struct {
 	Blocked    bool      `json:"blocked,omitempty"`
 }
 
+// DirectAdmission is the policy choice charged atomically with a direct hold.
+// Its exact identity is the containing AttemptKey.
+type DirectAdmission struct {
+	Policy api.Policy `json:"policy"`
+	Reason string     `json:"reason"`
+}
+
 type Hold struct {
 	Key               AttemptKey     `json:"key"`
 	JobName           string         `json:"jobName"`
@@ -107,6 +114,7 @@ type Hold struct {
 	Report         AcceptedReport   `json:"report,omitzero"`
 	Outcome        DrainOutcome     `json:"outcome,omitzero"`
 	Manual         ManualCheckpoint `json:"manual,omitzero"`
+	Direct         DirectAdmission  `json:"direct,omitzero"`
 }
 
 // CheckpointVersion is the immutable commit described by the worker report.
@@ -322,6 +330,12 @@ func validFacts(h Hold) bool {
 		(!h.PermittedAt.IsZero() && (h.BoundAt.IsZero() || h.PermittedAt.Before(h.BoundAt))) ||
 		(!h.DrainStartedAt.IsZero() && (h.DrainStartedAt.Before(h.ReservedAt) || h.DrainStartedAt.Before(h.BoundAt) || h.DrainStartedAt.Before(h.PermittedAt))) {
 		return false
+	}
+	if d := h.Direct; d != (DirectAdmission{}) {
+		if (d.Policy != api.PolicyFIFO && d.Policy != api.PolicyPriorityOnly && d.Policy != api.PolicyCheckpointAware) ||
+			(d.Reason != "Fits" && d.Reason != "Backfill") {
+			return false
+		}
 	}
 	if h.Outcome != (DrainOutcome{}) {
 		switch h.Outcome.Phase {

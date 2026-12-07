@@ -49,7 +49,7 @@ func (s *Scheduler) observeGrace(ctx context.Context, d *ledger.Decision, now ti
 		if d.Expiry == "" {
 			elapsed = 0
 		}
-		o.metrics.Grace(d.Queue.Name, d.Policy, reason, elapsed)
+		o.metrics.Grace(observability.QueueKey(d.Queue), d.Policy, reason, elapsed)
 	}
 	s.emitDecision(ctx, d, "grace-ended", reason, kind, message)
 }
@@ -125,16 +125,24 @@ func (l *Lifecycle) updateStatus(ctx context.Context, j *api.TrainingJob, before
 	return nil
 }
 
-func (s *Scheduler) queueSamples(snap ledger.Snapshot, v namespaceView, now time.Time) map[string]observability.QueueSample {
-	samples := make(map[string]observability.QueueSample, len(v.queues))
+func queueKey(q *api.TrainingQueue) observability.QueueKey {
+	return observability.QueueKey{Name: q.Name, UID: q.UID}
+}
+
+func (s *Scheduler) queueSamples(snap ledger.Snapshot, v namespaceView, now time.Time) map[observability.QueueKey]observability.QueueSample {
+	samples := make(map[observability.QueueKey]observability.QueueSample, len(v.queues))
 	for _, p := range v.policy.Pending {
-		name := v.jobs[p.UID].Spec.QueueName
-		sample := samples[name]
+		if _, reserved := v.held[p.UID]; reserved {
+			continue
+		}
+		q := queueKey(v.queues[v.jobs[p.UID].Spec.QueueName])
+		sample := samples[q]
 		sample.Wait = max(sample.Wait, p.QueuedDuration)
-		samples[name] = sample
+		samples[q] = sample
 	}
 	for uid, j := range v.jobs {
-		if terminalJob(j) || !j.DeletionTimestamp.IsZero() || v.queues[j.Spec.QueueName] == nil {
+		queue := v.queues[j.Spec.QueueName]
+		if terminalJob(j) || !j.DeletionTimestamp.IsZero() || queue == nil {
 			continue
 		}
 		var at time.Time
@@ -143,6 +151,9 @@ func (s *Scheduler) queueSamples(snap ledger.Snapshot, v namespaceView, now time
 		}
 		if key, ok := v.held[uid]; ok {
 			h := snap.State.Holds[key]
+			if h.Queue.UID != queue.UID {
+				continue // a replaced queue does not inherit an old hold's observation
+			}
 			r := h.Report
 			if c := j.Status.LatestCheckpoint; r.Checkpoint.Sequence > 0 && (c == nil || c.Attempt < key.Number || c.Attempt == key.Number && c.Sequence < r.Checkpoint.Sequence) {
 				at = r.CheckpointAcceptedAt
@@ -151,10 +162,11 @@ func (s *Scheduler) queueSamples(snap ledger.Snapshot, v namespaceView, now time
 		if at.IsZero() {
 			continue
 		}
-		sample := samples[j.Spec.QueueName]
+		q := queueKey(queue)
+		sample := samples[q]
 		sample.CheckpointAge = max(sample.CheckpointAge, now.Sub(at))
 		sample.HasCheckpoint = true
-		samples[j.Spec.QueueName] = sample
+		samples[q] = sample
 	}
 	return samples
 }

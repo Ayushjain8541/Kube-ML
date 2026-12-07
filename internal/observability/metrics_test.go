@@ -15,11 +15,13 @@ func TestMetricsAfterPreemption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.Decision("batch", api.PolicyCheckpointAware, "PreemptionRequired", true)
-	m.Grace("batch", api.PolicyCheckpointAware, "StopAuthorized", 2500*time.Millisecond)
-	m.Checkpoint("batch", 20)
-	m.Recovery("batch", 375)
-	m.SetQueues(map[string]QueueSample{"batch": {Wait: 6 * time.Second, CheckpointAge: 11 * time.Second, HasCheckpoint: true,
+	batch := QueueKey{Name: "batch", UID: "batch-uid"}
+	m.TrackQueues(map[QueueKey]struct{}{batch: {}})
+	m.Decision(batch, api.PolicyCheckpointAware, "PreemptionRequired", true)
+	m.Grace(batch, api.PolicyCheckpointAware, "StopAuthorized", 2500*time.Millisecond)
+	m.Checkpoint(batch, 20)
+	m.Recovery(batch, 375)
+	m.SetQueues(map[QueueKey]QueueSample{batch: {Wait: 6 * time.Second, CheckpointAge: 11 * time.Second, HasCheckpoint: true,
 		Reserved: api.Resources{CPUMilli: 2500, MemoryBytes: 4096, GPUs: 2}, Occupied: api.Resources{CPUMilli: 1500, MemoryBytes: 2048, GPUs: 1}}})
 	families, err := reg.Gather()
 	if err != nil {
@@ -96,5 +98,61 @@ func TestMetricsAfterPreemption(t *testing.T) {
 		case "kubeml_queue_seconds", "kubeml_checkpoint_age_seconds", "kubeml_resources_reserved", "kubeml_resources_occupied":
 			t.Fatalf("stale gauge: %s", f.GetName())
 		}
+	}
+}
+
+func TestQueueChurnDropsEverySeriesWithoutResettingOtherQueues(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	m, err := Register(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep := QueueKey{Name: "keep", UID: "keep-uid"}
+	removed := QueueKey{Name: "removed", UID: "removed-uid"}
+	original := QueueKey{Name: "reused", UID: "original-uid"}
+	replacement := QueueKey{Name: "reused", UID: "replacement-uid"}
+	m.TrackQueues(map[QueueKey]struct{}{keep: {}, removed: {}, original: {}})
+	m.SetQueues(map[QueueKey]QueueSample{keep: {}, removed: {HasCheckpoint: true}, original: {HasCheckpoint: true}})
+	record := func(q QueueKey) {
+		m.Decision(q, api.PolicyCheckpointAware, "PreemptionRequired", true)
+		m.Grace(q, api.PolicyCheckpointAware, "StopAuthorized", time.Second)
+		m.Checkpoint(q, 750)
+		m.Recovery(q, 250)
+	}
+	record(keep)
+	record(removed)
+	record(original)
+	record(original)
+	m.TrackQueues(map[QueueKey]struct{}{keep: {}, replacement: {}})
+	m.SetQueues(map[QueueKey]QueueSample{keep: {}, removed: {HasCheckpoint: true}, original: {HasCheckpoint: true}})
+	record(removed)
+	record(original)
+	record(replacement)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := 0
+	for _, f := range families {
+		for _, s := range f.Metric {
+			for _, label := range s.Label {
+				if label.GetName() != "queue" {
+					continue
+				}
+				if label.GetValue() != "keep" && (label.GetValue() != "reused" || s.Gauge != nil) {
+					t.Errorf("stale queue in %s: %v", f.GetName(), s)
+					continue
+				}
+				if s.Counter != nil || s.Histogram != nil {
+					history++
+					if s.GetCounter().GetValue()+float64(s.GetHistogram().GetSampleCount()) != 1 {
+						t.Errorf("unaffected series was reset or modified: %v", s)
+					}
+				}
+			}
+		}
+	}
+	if history != 10 {
+		t.Fatalf("lost unaffected or replacement history, got %d vector children, want 10", history)
 	}
 }

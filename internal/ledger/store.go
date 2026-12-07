@@ -176,6 +176,9 @@ func (s *Store) Reserve(ctx context.Context, from Snapshot, h Hold, queueCap, po
 				return Snapshot{}, ErrBudget
 			}
 		}
+		if d.Incoming.Key == h.Key && h.Direct != (DirectAdmission{}) {
+			return Snapshot{}, invalid("preempting admission cannot carry a direct decision")
+		}
 	}
 	queue, pool := h.Resources, h.Resources
 	for _, previous := range state.Holds {
@@ -213,7 +216,7 @@ func checkTransitions(current, next State) error {
 			return invalid("attempt %+v must be added with Reserve", key)
 		}
 		if h.JobName != old.JobName || h.Queue != old.Queue || h.Resources != old.Resources || !h.ReservedAt.Equal(old.ReservedAt) ||
-			h.EffectivePriority != old.EffectivePriority ||
+			h.EffectivePriority != old.EffectivePriority || h.Direct != old.Direct ||
 			(old.NativeJob.Name != "" && old.NativeJob.Name != h.NativeJob.Name) ||
 			(old.NativeJob.UID != "" && old.NativeJob.UID != h.NativeJob.UID) ||
 			(old.Pod.UID != "" && old.Pod != h.Pod) || (old.Node.UID != "" && old.Node != h.Node) ||

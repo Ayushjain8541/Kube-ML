@@ -9,6 +9,7 @@ import (
 
 	"kubeml.dev/scheduler/internal/execution"
 	"kubeml.dev/scheduler/internal/ledger"
+	"kubeml.dev/scheduler/internal/observability"
 	strictjson "sigs.k8s.io/json"
 )
 
@@ -96,7 +97,7 @@ func acceptParsed(current ReportState, w wireReport, receivedAt time.Time) (Repo
 func (s *Scheduler) ingestTelemetry(ctx context.Context, snap ledger.Snapshot) (ledger.Snapshot, error) {
 	changed := false
 	type observation struct {
-		queue                      string
+		queue                      observability.QueueKey
 		checkpoint, restore        bool
 		writeMillis, restoreMillis int64
 	}
@@ -146,7 +147,7 @@ func (s *Scheduler) ingestTelemetry(ctx context.Context, snap ledger.Snapshot) (
 			// A verified restore-required control also identifies sub-ms restores.
 			restore := hold.Report.Seq == 0 && (next.RestoreMillis > 0 || sample.MustRestore)
 			if checkpoint || restore {
-				observations = append(observations, observation{hold.Queue.Name, checkpoint, restore, next.Checkpoint.WriteMillis, next.RestoreMillis})
+				observations = append(observations, observation{observability.QueueKey(hold.Queue), checkpoint, restore, next.Checkpoint.WriteMillis, next.RestoreMillis})
 			}
 		}
 		hold.Report = next

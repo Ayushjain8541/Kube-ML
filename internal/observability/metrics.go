@@ -5,9 +5,16 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/apimachinery/pkg/types"
 
 	api "kubeml.dev/scheduler/api/v1alpha1"
 )
+
+// QueueKey scopes samples to the current API object, but only Name is a label.
+type QueueKey struct {
+	Name string
+	UID  types.UID
+}
 
 // QueueSample is the controller's last successful accounting observation.
 // Wait is the maximum accumulated eligible wait among pending jobs; checkpoint
@@ -21,7 +28,8 @@ type QueueSample struct {
 
 type Metrics struct {
 	mu                            sync.RWMutex
-	queues                        map[string]QueueSample
+	tracked                       map[QueueKey]struct{}
+	queues                        map[QueueKey]QueueSample
 	wait, age, reserved, occupied *prometheus.Desc
 	grace, checkpoint, recovery   *prometheus.HistogramVec
 	decisions, fallback           *prometheus.CounterVec
@@ -71,15 +79,14 @@ func (m *Metrics) Describe(out chan<- *prometheus.Desc) {
 
 func (m *Metrics) Collect(out chan<- prometheus.Metric) {
 	m.mu.RLock()
-	queues := m.queues
-	m.mu.RUnlock()
-	for q, s := range queues {
-		out <- prometheus.MustNewConstMetric(m.wait, prometheus.GaugeValue, s.Wait.Seconds(), q)
+	defer m.mu.RUnlock()
+	for q, s := range m.queues {
+		out <- prometheus.MustNewConstMetric(m.wait, prometheus.GaugeValue, s.Wait.Seconds(), q.Name)
 		if s.HasCheckpoint {
-			out <- prometheus.MustNewConstMetric(m.age, prometheus.GaugeValue, s.CheckpointAge.Seconds(), q)
+			out <- prometheus.MustNewConstMetric(m.age, prometheus.GaugeValue, s.CheckpointAge.Seconds(), q.Name)
 		}
-		resources(out, m.reserved, q, s.Reserved)
-		resources(out, m.occupied, q, s.Occupied)
+		resources(out, m.reserved, q.Name, s.Reserved)
+		resources(out, m.occupied, q.Name, s.Occupied)
 	}
 	for _, c := range []prometheus.Collector{m.grace, m.checkpoint, m.recovery, m.decisions, m.fallback, m.budget} {
 		c.Collect(out)
@@ -92,30 +99,73 @@ func resources(out chan<- prometheus.Metric, d *prometheus.Desc, q string, r api
 	out <- prometheus.MustNewConstMetric(d, prometheus.GaugeValue, float64(r.GPUs), q, "gpus")
 }
 
-// SetQueues replaces a complete snapshot. The caller transfers ownership.
-func (m *Metrics) SetQueues(samples map[string]QueueSample) {
+// TrackQueues replaces the set of live queue identities. Dropping or replacing
+// a queue removes its vectors and prevents stale observations re-adding them.
+// The caller transfers ownership of the set.
+func (m *Metrics) TrackQueues(active map[QueueKey]struct{}) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	for q := range m.tracked {
+		if _, keep := active[q]; keep {
+			continue
+		}
+		delete(m.queues, q)
+		labels := prometheus.Labels{"queue": q.Name}
+		m.grace.DeletePartialMatch(labels)
+		m.checkpoint.DeletePartialMatch(labels)
+		m.recovery.DeletePartialMatch(labels)
+		m.decisions.DeletePartialMatch(labels)
+		m.fallback.DeletePartialMatch(labels)
+	}
+	m.tracked = active
+}
+
+// SetQueues replaces a complete snapshot. The caller transfers ownership.
+func (m *Metrics) SetQueues(samples map[QueueKey]QueueSample) {
+	m.mu.Lock()
+	for q := range samples {
+		if _, ok := m.tracked[q]; !ok {
+			delete(samples, q)
+		}
+	}
 	m.queues = samples
 	m.mu.Unlock()
 }
 
-func (m *Metrics) Decision(queue string, p api.Policy, reason string, fallback bool) {
-	m.decisions.WithLabelValues(queue, policyLabel(p), reason).Inc()
+func (m *Metrics) Decision(queue QueueKey, p api.Policy, reason string, fallback bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tracked[queue]; !ok {
+		return
+	}
+	m.decisions.WithLabelValues(queue.Name, policyLabel(p), reason).Inc()
 	if fallback {
-		m.fallback.WithLabelValues(queue, policyLabel(p)).Inc()
+		m.fallback.WithLabelValues(queue.Name, policyLabel(p)).Inc()
 	}
 }
 
-func (m *Metrics) Grace(queue string, p api.Policy, reason string, d time.Duration) {
-	m.grace.WithLabelValues(queue, policyLabel(p), reason).Observe(max(0, d.Seconds()))
+func (m *Metrics) Grace(queue QueueKey, p api.Policy, reason string, d time.Duration) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tracked[queue]; ok {
+		m.grace.WithLabelValues(queue.Name, policyLabel(p), reason).Observe(max(0, d.Seconds()))
+	}
 }
 
-func (m *Metrics) Checkpoint(queue string, writeMillis int64) {
-	m.checkpoint.WithLabelValues(queue).Observe(float64(writeMillis) / 1000)
+func (m *Metrics) Checkpoint(queue QueueKey, writeMillis int64) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tracked[queue]; ok {
+		m.checkpoint.WithLabelValues(queue.Name).Observe(float64(writeMillis) / 1000)
+	}
 }
 
-func (m *Metrics) Recovery(queue string, restoreMillis int64) {
-	m.recovery.WithLabelValues(queue).Observe(float64(restoreMillis) / 1000)
+func (m *Metrics) Recovery(queue QueueKey, restoreMillis int64) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tracked[queue]; ok {
+		m.recovery.WithLabelValues(queue.Name).Observe(float64(restoreMillis) / 1000)
+	}
 }
 
 func (m *Metrics) BudgetViolation(reason string) { m.budget.WithLabelValues(reason).Inc() }

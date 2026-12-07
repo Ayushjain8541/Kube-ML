@@ -1,6 +1,8 @@
 package controller_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -10,6 +12,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "kubeml.dev/scheduler/api/v1alpha1"
@@ -98,6 +101,10 @@ func TestSchedulerObservesDurablePreemptionOnce(t *testing.T) {
 	assertEvents("Preempted", 1)
 	if v := metric(t, after, "kubeml_decisions_total", "reason", "Fits"); v != nil {
 		t.Fatalf("preempting admission was counted a second time: %v", v)
+	}
+	f.get(t, f.incoming)
+	if d := f.incoming.Status.LastDecision; d == nil || d.Reason != "PreemptionRequired" || d.ID == "" {
+		t.Fatalf("completing automatic STOP erased the proposal: %+v", d)
 	}
 	f.get(t, f.job)
 	if a := f.job.Status.Attempt; a == nil || a.DrainedAt == nil || a.OutcomeReason != "Preempted" {
@@ -195,6 +202,113 @@ func TestSchedulerObservesRestoreReportOnce(t *testing.T) {
 	if h := metric(t, reg, "kubeml_recovery_duration_seconds", "queue", "queue").GetHistogram(); h.GetSampleCount() != 1 || h.GetSampleSum() != 0.375 {
 		t.Fatalf("restore samples: %v", h)
 	}
+}
+
+func TestSchedulerDirectDecisionsAndAccountingOnActivePasses(t *testing.T) {
+	f := newSchedulerFixture(t, 0, api.GraceExpiryAbort, 1000, 500)
+	reg := prometheus.NewPedanticRegistry()
+	m, err := observability.Register(reg)
+	must(t, err)
+	f.scheduler.SetMetrics(m)
+	q := &api.TrainingQueue{ObjectMeta: metav1.ObjectMeta{Namespace: f.job.Namespace, Name: "queue"}}
+	f.get(t, q)
+	q.Spec.Backfill = true
+	must(t, f.live.Update(f.ctx, q))
+	head := &api.TrainingJob{ObjectMeta: metav1.ObjectMeta{Namespace: q.Namespace, Name: "gpu-head"}, Spec: f.job.Spec}
+	head.Spec.Resources.CPUMilli, head.Spec.Resources.GPUs, head.Spec.Priority = 1, 1, 99
+	must(t, f.live.Create(f.ctx, head))
+	second := f.pending(t, "another", q.Name, 250, 90)
+	third := f.pending(t, "third", q.Name, 200, 80)
+	// Existing decision may be from an earlier aborted proposal on this job.
+	second.Status.LastDecision = &api.SchedulingDecisionStatus{ID: "auto-old", Policy: api.PolicyCheckpointAware, Reason: "PreemptionRequired"}
+	must(t, f.live.Status().Update(f.ctx, second))
+	seen := map[string]bool{}
+	for _, tc := range []struct {
+		job      *api.TrainingJob
+		reserved float64
+		reason   string
+	}{{f.incoming, 1500, "Fits"}, {second, 1750, "Backfill"}, {third, 1950, "Backfill"}} {
+		f.reconcile(t)
+		f.get(t, tc.job)
+		d := tc.job.Status.LastDecision
+		if d == nil || d.ID == "" || d.ID == "auto-old" || seen[d.ID] || d.Reason != tc.reason || d.Policy != api.PolicyCheckpointAware || tc.job.Status.Attempt == nil {
+			t.Errorf("missing or incorrect durable decision on %s: %+v", tc.job.Name, tc.job.Status)
+		} else {
+			seen[d.ID] = true
+		}
+		if v := metric(t, reg, "kubeml_resources_reserved", "resource", "cpu_millicores").GetGauge().GetValue(); v != tc.reserved {
+			t.Errorf("after %s, reserved %v, want %v", tc.job.Name, v, tc.reserved)
+		}
+		if v := metric(t, reg, "kubeml_resources_occupied", "resource", "cpu_millicores").GetGauge().GetValue(); v != 1000 {
+			t.Errorf("after %s, occupied %v, want 1000", tc.job.Name, v)
+		}
+	}
+}
+
+func TestSchedulerReplaysDirectDecisionAfterStatusFailure(t *testing.T) {
+	f := newSchedulerFixture(t, 0, api.GraceExpiryAbort, 1000, 500)
+	fault := errors.New("interrupted before admission status write")
+	f.useClient(admissionStatusFault{Client: f.live, name: f.incoming.Name, err: fault})
+	reg := prometheus.NewPedanticRegistry()
+	m, err := observability.Register(reg)
+	must(t, err)
+	f.scheduler.SetMetrics(m)
+	_, err = f.scheduler.Reconcile(f.ctx, ctrl.Request{NamespacedName: client.ObjectKey{Namespace: f.job.Namespace}})
+	if !errors.Is(err, fault) {
+		t.Fatalf("wanted status fault, got %v", err)
+	}
+	if v := metric(t, reg, "kubeml_decisions_total", "reason", "Fits").GetCounter().GetValue(); v != 1 {
+		t.Fatalf("reservation was not counted before the status failure: %v", v)
+	}
+	f.get(t, f.incoming)
+	if f.incoming.Status.LastDecision != nil || f.incoming.Status.Attempt != nil {
+		t.Fatalf("fault did not interrupt status: %+v", f.incoming.Status)
+	}
+	// Change the queue policy before takeover. The replay must use the policy
+	// from the persisted reservation rather than today's policy.
+	q := &api.TrainingQueue{ObjectMeta: metav1.ObjectMeta{Namespace: f.job.Namespace, Name: f.incoming.Spec.QueueName}}
+	f.get(t, q)
+	q.Spec.Policy = api.PolicyFIFO
+	must(t, f.live.Update(f.ctx, q))
+	f.restart(t, "direct-admission-takeover")
+	after := prometheus.NewPedanticRegistry()
+	m, err = observability.Register(after)
+	must(t, err)
+	f.scheduler.SetMetrics(m)
+	f.reconcile(t)
+	f.get(t, f.incoming)
+	d := f.incoming.Status.LastDecision
+	if d == nil || d.ID == "" || d.Reason != "Fits" || d.Policy != api.PolicyCheckpointAware || f.incoming.Status.Attempt == nil {
+		t.Fatalf("replay did not project the original reservation: %+v", f.incoming.Status)
+	}
+	id := d.ID
+	f.reconcile(t)
+	f.get(t, f.incoming)
+	if f.incoming.Status.LastDecision.ID != id || metric(t, after, "kubeml_decisions_total", "reason", "Fits") != nil {
+		t.Fatal("projected reservation was replaced or counted again")
+	}
+}
+
+type admissionStatusFault struct {
+	client.Client
+	name string
+	err  error
+}
+
+func (c admissionStatusFault) Status() client.SubResourceWriter {
+	return admissionStatusWriter{SubResourceWriter: c.Client.Status(), fault: c}
+}
+
+type admissionStatusWriter struct {
+	client.SubResourceWriter
+	fault admissionStatusFault
+}
+
+func (w admissionStatusWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if j, ok := obj.(*api.TrainingJob); ok && j.Name == w.fault.name && j.Status.Attempt != nil {
+		return w.fault.err
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
 }
 
 func metric(t *testing.T, r *prometheus.Registry, name, label, value string) *dto.Metric {

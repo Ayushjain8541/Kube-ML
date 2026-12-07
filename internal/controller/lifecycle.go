@@ -11,6 +11,7 @@ import (
 	api "kubeml.dev/scheduler/api/v1alpha1"
 	"kubeml.dev/scheduler/internal/execution"
 	"kubeml.dev/scheduler/internal/ledger"
+	"kubeml.dev/scheduler/internal/observability"
 	"kubeml.dev/scheduler/internal/policy"
 
 	corev1 "k8s.io/api/core/v1"
@@ -107,17 +108,21 @@ func (l *Lifecycle) admitFrom(ctx context.Context, submitted *api.TrainingJob, p
 			Queue: ledger.ObjectIdentity{Name: queue.Name, UID: queue.UID}, Resources: job.Spec.Resources,
 			NativeJob: ledger.ObjectIdentity{Name: execution.AttemptName(key)}, ReservedAt: now,
 			EffectivePriority: policy.EffectivePriority(pendingView(&job, &queue, now), queue.Spec)}
+		if reason != "" {
+			h.Direct = ledger.DirectAdmission{Policy: queue.Spec.Policy, Reason: reason}
+		}
 		if job.Status.CooldownUntil != nil {
 			h.CooldownUntil = job.Status.CooldownUntil.Time.UTC()
 		}
 		if _, err := l.store.Reserve(ctx, s, h, queue.Spec.Budget, l.pool); err != nil {
 			return err
 		}
-		if l.observer != nil && reason != "" {
-			l.observer.metrics.Decision(queue.Name, queue.Spec.Policy, reason, false)
-			l.observer.emit(ctx, job.Namespace, job.Name, job.UID, "TrainingJob", fmt.Sprintf("attempt/%d/reserved", key.Number),
-				reason, corev1.EventTypeNormal, "Reserved capacity for the native attempt",
-				"queue", queue.Name, "policy", queue.Spec.Policy, "attempt", key.Number, "effectivePriority", h.EffectivePriority)
+		if o := l.observer; o != nil && h.Direct != (ledger.DirectAdmission{}) {
+			id := directDecisionID(h.Key)
+			o.metrics.Decision(observability.QueueKey(h.Queue), h.Direct.Policy, h.Direct.Reason, false)
+			o.emit(ctx, job.Namespace, job.Name, job.UID, "TrainingJob", id,
+				h.Direct.Reason, corev1.EventTypeNormal, "Reserved capacity for the native attempt",
+				"queue", queue.Name, "policy", h.Direct.Policy, "attempt", key.Number, "effectivePriority", h.EffectivePriority, "decision", id)
 		}
 	}
 	return l.resume(ctx, &job, h)
@@ -259,6 +264,9 @@ func mirrorAttempt(job *api.TrainingJob, h ledger.Hold) error {
 		}
 		admitted := metav1.NewTime(h.ReservedAt)
 		job.Status.Attempt = &api.JobAttemptStatus{Number: h.Key.Number, AdmittedAt: &admitted}
+		if d := h.Direct; d != (ledger.DirectAdmission{}) {
+			job.Status.LastDecision = &api.SchedulingDecisionStatus{ID: directDecisionID(h.Key), Policy: d.Policy, Reason: d.Reason}
+		}
 	}
 	attempt := job.Status.Attempt
 	if h.NativeJob.UID != "" && (attempt.JobRef == nil || attempt.JobRef.UID != h.NativeJob.UID) {
@@ -269,6 +277,8 @@ func mirrorAttempt(job *api.TrainingJob, h ledger.Hold) error {
 	}
 	return nil
 }
+
+func directDecisionID(key ledger.AttemptKey) string { return "direct-" + execution.AttemptID(key) }
 
 func mirrorReport(job *api.TrainingJob, r ledger.AcceptedReport) {
 	if r.Seq == 0 {

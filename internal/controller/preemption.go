@@ -13,6 +13,7 @@ import (
 	"kubeml.dev/scheduler/internal/accounting"
 	"kubeml.dev/scheduler/internal/execution"
 	"kubeml.dev/scheduler/internal/ledger"
+	"kubeml.dev/scheduler/internal/observability"
 	"kubeml.dev/scheduler/internal/policy"
 
 	corev1 "k8s.io/api/core/v1"
@@ -334,7 +335,7 @@ func (s *Scheduler) propose(ctx context.Context, snap ledger.Snapshot, v namespa
 		return err
 	}
 	if o := s.lifecycle.observer; o != nil {
-		o.metrics.Decision(q.Name, d.Policy, d.Reason, d.CostFallback)
+		o.metrics.Decision(observability.QueueKey(d.Queue), d.Policy, d.Reason, d.CostFallback)
 		s.emitDecision(ctx, d, "proposed", d.Reason, corev1.EventTypeNormal, fmt.Sprintf(
 			"Entered checkpoint grace for %d victim attempts (%s, estimated cost %d millicore-seconds and %d GPU-milliseconds, telemetry fallback=%t, effective priority=%d)",
 			len(d.Victims), d.Policy, d.Cost.CPUMilliCoreSeconds, d.Cost.GPUMilliseconds, d.CostFallback,
@@ -450,6 +451,11 @@ func (s *Scheduler) completeStop(ctx context.Context, snap ledger.Snapshot, v na
 	d := snap.State.Decision
 	if j, q := v.incoming(d); j != nil && accounting.Fits(j.Spec.Resources, v.policy.PoolFree) &&
 		accounting.Fits(j.Spec.Resources, subtract(q.Spec.Budget, v.reserved[q.UID])) {
+		// Preserve the original decision even if the status write at proposal
+		// or STOP failed before a leader change. No direct marker is needed.
+		if err := s.projectDecision(ctx, j, q, d, "WaitingForDrain", now); err != nil {
+			return err
+		}
 		// The proposal counted this decision; completing its admission is not another choice.
 		if err := s.lifecycle.admitFrom(ctx, j, q, snap, now, ""); err != nil {
 			return err

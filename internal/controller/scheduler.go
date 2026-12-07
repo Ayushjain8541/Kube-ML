@@ -67,6 +67,17 @@ func (s *Scheduler) reconcile(ctx context.Context) (ctrl.Result, error) {
 			return ctrl.Result{}, err
 		}
 	}
+	queues, err := s.trainingQueues(ctx)
+	if err != nil {
+		return ctrl.Result{}, errors.Join(advanceErr, err)
+	}
+	if o := s.lifecycle.observer; o != nil {
+		active := make(map[observability.QueueKey]struct{}, len(queues))
+		for _, q := range queues {
+			active[queueKey(q)] = struct{}{}
+		}
+		o.metrics.TrackQueues(active)
+	}
 	snap, err = s.ingestTelemetry(ctx, snap)
 	if err != nil {
 		return ctrl.Result{}, errors.Join(advanceErr, err)
@@ -83,7 +94,7 @@ func (s *Scheduler) reconcile(ctx context.Context) (ctrl.Result, error) {
 		}
 	}
 	now := s.now().UTC()
-	v, err := s.subjects(ctx)
+	v, err := s.subjects(ctx, queues)
 	if err != nil {
 		return ctrl.Result{}, errors.Join(advanceErr, err)
 	}
@@ -101,8 +112,13 @@ func (s *Scheduler) reconcile(ctx context.Context) (ctrl.Result, error) {
 	}
 	result := ctrl.Result{RequeueAfter: requeue}
 	problems := errors.Join(advanceErr, lifecycleErr, s.attempts.SweepOrphans(ctx), s.pruneCheckpointRequests(ctx, snap))
+	// Publish accounting after this pass's effects. Reusing the planning
+	// snapshot here would omit newly reserved holds and their native Jobs.
+	finish := func(result ctrl.Result, problems error) (ctrl.Result, error) {
+		return result, errors.Join(problems, s.projectQueues(ctx, v, now))
+	}
 	if d != nil && d.Phase == ledger.DecisionStop && !victimsHeld(d, snap) {
-		return ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, s.completeStop(ctx, snap, v, now))
+		return finish(ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, s.completeStop(ctx, snap, v, now)))
 	}
 	in := v.policy
 	if d != nil {
@@ -117,10 +133,10 @@ func (s *Scheduler) reconcile(ctx context.Context) (ctrl.Result, error) {
 		} else {
 			err = s.lifecycle.admitFrom(ctx, job, q, snap, now, choice.Reason)
 		}
-		return ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, err, s.resumeHeld(ctx, snap, v),
-			s.projectPending(ctx, v, in, d, previous, choice.IncomingUID, now))
+		return finish(ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, err, s.resumeHeld(ctx, snap, v),
+			s.projectPending(ctx, v, in, d, previous, choice.IncomingUID, now)))
 	}
-	return result, errors.Join(problems, s.resumeHeld(ctx, snap, v), s.projectPending(ctx, v, in, d, previous, "", now), s.projectQueues(ctx, snap, v, now))
+	return finish(result, errors.Join(problems, s.resumeHeld(ctx, snap, v), s.projectPending(ctx, v, in, d, previous, "", now)))
 }
 
 type namespaceView struct {
@@ -133,40 +149,54 @@ type namespaceView struct {
 }
 
 func (s *Scheduler) view(ctx context.Context, snap ledger.Snapshot, now time.Time, observeRunning bool) (namespaceView, error) {
-	v, err := s.subjects(ctx)
+	queues, err := s.trainingQueues(ctx)
+	if err != nil {
+		return namespaceView{}, err
+	}
+	v, err := s.subjects(ctx, queues)
 	if err != nil {
 		return namespaceView{}, err
 	}
 	return s.viewFrom(ctx, snap, now, observeRunning, v)
 }
 
-func (s *Scheduler) subjects(ctx context.Context) (namespaceView, error) {
+func (s *Scheduler) subjects(ctx context.Context, queues map[string]*api.TrainingQueue) (namespaceView, error) {
 	ns := client.InNamespace(s.attempts.Namespace())
 	var jobs api.TrainingJobList
-	var queues api.TrainingQueueList
 	if err := s.live.List(ctx, &jobs, ns); err != nil {
 		return namespaceView{}, err
 	}
-	if err := s.live.List(ctx, &queues, ns); err != nil {
-		return namespaceView{}, err
-	}
-	v := namespaceView{jobs: make(map[types.UID]*api.TrainingJob, len(jobs.Items)), queues: make(map[string]*api.TrainingQueue, len(queues.Items))}
+	v := namespaceView{jobs: make(map[types.UID]*api.TrainingJob, len(jobs.Items)), queues: queues}
 	for i := range jobs.Items {
 		j := &jobs.Items[i]
 		v.jobs[j.UID] = j
 	}
-	for i := range queues.Items {
-		q := &queues.Items[i]
-		if q.DeletionTimestamp.IsZero() {
-			v.queues[q.Name] = q
-		}
-	}
 	return v, nil
 }
 
-func (s *Scheduler) viewFrom(ctx context.Context, snap ledger.Snapshot, now time.Time, observeRunning bool, v namespaceView) (namespaceView, error) {
-	v.reserved = make(map[types.UID]api.Resources, len(v.queues))
-	v.held = make(map[types.UID]ledger.AttemptKey, len(snap.State.Holds))
+func (s *Scheduler) trainingQueues(ctx context.Context) (map[string]*api.TrainingQueue, error) {
+	var queues api.TrainingQueueList
+	if err := s.live.List(ctx, &queues, client.InNamespace(s.attempts.Namespace())); err != nil {
+		return nil, err
+	}
+	live := make(map[string]*api.TrainingQueue, len(queues.Items))
+	for i := range queues.Items {
+		q := &queues.Items[i]
+		if q.DeletionTimestamp.IsZero() {
+			live[q.Name] = q
+		}
+	}
+	return live, nil
+}
+
+func (v *namespaceView) account(snap ledger.Snapshot) api.Resources {
+	if v.reserved == nil {
+		v.reserved = make(map[types.UID]api.Resources, len(v.queues))
+		v.held = make(map[types.UID]ledger.AttemptKey, len(snap.State.Holds))
+	} else {
+		clear(v.reserved)
+		clear(v.held)
+	}
 	var poolUsed api.Resources
 	for key, h := range snap.State.Holds {
 		v.held[key.JobUID] = key
@@ -174,6 +204,11 @@ func (s *Scheduler) viewFrom(ctx context.Context, snap ledger.Snapshot, now time
 		poolUsed, _ = accounting.Add(poolUsed, h.Resources)
 		v.reserved[h.Queue.UID], _ = accounting.Add(v.reserved[h.Queue.UID], h.Resources)
 	}
+	return poolUsed
+}
+
+func (s *Scheduler) viewFrom(ctx context.Context, snap ledger.Snapshot, now time.Time, observeRunning bool, v namespaceView) (namespaceView, error) {
+	poolUsed := v.account(snap)
 	v.policy.PoolFree = subtract(s.lifecycle.pool, poolUsed)
 	for _, q := range v.queues {
 		v.policy.Queues = append(v.policy.Queues, policy.QueueView{UID: q.UID, Spec: q.Spec, Free: subtract(q.Spec.Budget, v.reserved[q.UID])})
@@ -327,10 +362,15 @@ func (s *Scheduler) projectWaiting(ctx context.Context, j *api.TrainingJob, prio
 	return s.lifecycle.updateStatus(ctx, j, before)
 }
 
-func (s *Scheduler) projectQueues(ctx context.Context, snap ledger.Snapshot, v namespaceView, now time.Time) error {
+func (s *Scheduler) projectQueues(ctx context.Context, v namespaceView, now time.Time) error {
+	snap, err := s.lifecycle.snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	poolUsed := v.account(snap)
 	o := s.lifecycle.observer
 	if o != nil {
-		over := !accounting.Fits(api.Resources{}, v.policy.PoolFree)
+		over := !accounting.Fits(poolUsed, s.lifecycle.pool)
 		if over && !o.poolOverBudget {
 			o.metrics.BudgetViolation("PoolBudget")
 		}
@@ -364,7 +404,7 @@ func (s *Scheduler) projectQueues(ctx context.Context, snap ledger.Snapshot, v n
 			}
 		}
 	}
-	var samples map[string]observability.QueueSample
+	var samples map[observability.QueueKey]observability.QueueSample
 	if o != nil {
 		samples = s.queueSamples(snap, v, now)
 	}
@@ -373,7 +413,7 @@ func (s *Scheduler) projectQueues(ctx context.Context, snap ledger.Snapshot, v n
 		used, err := accounting.Occupied(byQueue[q.UID])
 		if err != nil {
 			problems = errors.Join(problems, err)
-			delete(samples, q.Name)
+			delete(samples, queueKey(q))
 			continue
 		}
 		reserved := v.reserved[q.UID]
@@ -404,9 +444,10 @@ func (s *Scheduler) projectQueues(ctx context.Context, snap ledger.Snapshot, v n
 			}
 		}
 		if o != nil {
-			sample := samples[q.Name]
+			key := queueKey(q)
+			sample := samples[key]
 			sample.Reserved, sample.Occupied = reserved, used
-			samples[q.Name] = sample
+			samples[key] = sample
 		}
 	}
 	if o != nil {
