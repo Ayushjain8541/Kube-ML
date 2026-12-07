@@ -88,7 +88,7 @@ func (s *Scheduler) reconcile(ctx context.Context) (ctrl.Result, error) {
 		return ctrl.Result{}, errors.Join(advanceErr, err)
 	}
 	result := ctrl.Result{RequeueAfter: requeue}
-	problems := errors.Join(advanceErr, s.attempts.SweepOrphans(ctx))
+	problems := errors.Join(advanceErr, s.attempts.SweepOrphans(ctx), s.pruneCheckpointRequests(ctx, snap))
 	if d != nil && d.Phase == ledger.DecisionStop && !victimsHeld(d, snap) {
 		return ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, s.completeStop(ctx, snap, v, now))
 	}
@@ -105,16 +105,18 @@ func (s *Scheduler) reconcile(ctx context.Context) (ctrl.Result, error) {
 		} else {
 			err = s.lifecycle.admitFrom(ctx, job, q, snap, now)
 		}
-		return ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, err, s.resumeHeld(ctx, snap, v))
+		return ctrl.Result{RequeueAfter: time.Millisecond}, errors.Join(problems, err, s.resumeHeld(ctx, snap, v),
+			s.projectPending(ctx, v, in, d, previous, choice.IncomingUID, now))
 	}
-	return result, errors.Join(problems, s.resumeHeld(ctx, snap, v), s.projectPending(ctx, v, d, previous, choice.Reason, now), s.projectQueues(ctx, snap, v))
+	return result, errors.Join(problems, s.resumeHeld(ctx, snap, v), s.projectPending(ctx, v, in, d, previous, "", now), s.projectQueues(ctx, snap, v))
 }
 
 type namespaceView struct {
-	policy   policy.Snapshot
-	jobs     map[types.UID]*api.TrainingJob
-	queues   map[string]*api.TrainingQueue
-	reserved map[types.UID]api.Resources
+	policy       policy.Snapshot
+	jobs         map[types.UID]*api.TrainingJob
+	missingQueue []*api.TrainingJob
+	queues       map[string]*api.TrainingQueue
+	reserved     map[types.UID]api.Resources
 }
 
 func (s *Scheduler) view(ctx context.Context, snap ledger.Snapshot, now time.Time, observeRunning bool) (namespaceView, error) {
@@ -147,10 +149,13 @@ func (s *Scheduler) view(ctx context.Context, snap ledger.Snapshot, now time.Tim
 	for i := range jobs.Items {
 		j := &jobs.Items[i]
 		v.jobs[j.UID] = j
-		if q := v.queues[j.Spec.QueueName]; q != nil && pendingJob(j) {
-			if _, hasHold := held[j.UID]; !hasHold {
-				v.policy.Pending = append(v.policy.Pending, pendingView(j, q, now))
-			}
+		if _, hasHold := held[j.UID]; hasHold || !pendingJob(j) {
+			continue
+		}
+		if q := v.queues[j.Spec.QueueName]; q != nil {
+			v.policy.Pending = append(v.policy.Pending, pendingView(j, q, now))
+		} else {
+			v.missingQueue = append(v.missingQueue, j)
 		}
 	}
 	if !observeRunning {
@@ -240,9 +245,19 @@ func isStopVictim(d *ledger.Decision, key ledger.AttemptKey) bool {
 	return false
 }
 
-func (s *Scheduler) projectPending(ctx context.Context, v namespaceView, d, previous *ledger.Decision, reason string, now time.Time) error {
+func (s *Scheduler) projectPending(ctx context.Context, v namespaceView, in policy.Snapshot, d, previous *ledger.Decision, selected types.UID, now time.Time) error {
 	var problems error
+	for _, j := range v.missingQueue {
+		problems = errors.Join(problems, s.projectWaiting(ctx, j, int64(j.Spec.Priority), "MissingQueue", "The requested TrainingQueue does not exist"))
+	}
+	free := make(map[types.UID]api.Resources, len(in.Queues))
+	for _, q := range in.Queues {
+		free[q.UID] = q.Free
+	}
 	for _, p := range v.policy.Pending {
+		if p.UID == selected {
+			continue
+		}
 		j := v.jobs[p.UID]
 		q := v.queues[j.Spec.QueueName]
 		if d != nil && d.Incoming.Key.JobUID == p.UID && j.Generation == d.IncomingGeneration && q.UID == d.Queue.UID {
@@ -253,23 +268,33 @@ func (s *Scheduler) projectPending(ctx context.Context, v namespaceView, d, prev
 			problems = errors.Join(problems, s.projectDecision(ctx, j, q, d, reason, now))
 			continue
 		}
-		if previous != nil && previous.Incoming.Key.JobUID == p.UID {
-			continue // retain the just-recorded abort reason for this pass
+		if d == nil && previous != nil && previous.Incoming.Key.JobUID == p.UID {
+			continue // preserve the just-recorded abort reason for this pass
 		}
-		before := j.Status.DeepCopy()
-		j.Status.Phase = api.PhaseQueued
-		j.Status.ObservedGeneration = j.Generation
-		j.Status.EffectivePriority = policy.EffectivePriority(p, q.Spec)
-		j.Status.QueueReason = reason
-		if reason != "" {
-			meta.SetStatusCondition(&j.Status.Conditions, metav1.Condition{Type: api.ConditionQueued, Status: metav1.ConditionTrue,
-				ObservedGeneration: j.Generation, Reason: reason, Message: "Waiting for schedulable capacity"})
+		reason, message := "WaitingForQueueOrder", "Waiting for jobs ranked ahead"
+		switch {
+		case !accounting.Fits(p.Resources, free[q.UID]):
+			reason, message = policy.ReasonQueueBudget, "Waiting for capacity in the requested TrainingQueue"
+		case !accounting.Fits(p.Resources, in.PoolFree):
+			reason, message = policy.ReasonPoolContention, "Waiting for shared pool capacity"
 		}
-		if !reflect.DeepEqual(*before, j.Status) {
-			problems = errors.Join(problems, s.live.Status().Update(ctx, j))
-		}
+		problems = errors.Join(problems, s.projectWaiting(ctx, j, policy.EffectivePriority(p, q.Spec), reason, message))
 	}
 	return problems
+}
+
+func (s *Scheduler) projectWaiting(ctx context.Context, j *api.TrainingJob, priority int64, reason, message string) error {
+	before := j.Status.DeepCopy()
+	j.Status.Phase = api.PhaseQueued
+	j.Status.ObservedGeneration = j.Generation
+	j.Status.EffectivePriority = priority
+	j.Status.QueueReason = reason
+	meta.SetStatusCondition(&j.Status.Conditions, metav1.Condition{Type: api.ConditionQueued, Status: metav1.ConditionTrue,
+		ObservedGeneration: j.Generation, Reason: reason, Message: message})
+	if reflect.DeepEqual(*before, j.Status) {
+		return nil
+	}
+	return s.live.Status().Update(ctx, j)
 }
 
 func (s *Scheduler) projectQueues(ctx context.Context, snap ledger.Snapshot, v namespaceView) error {

@@ -103,6 +103,7 @@ type CheckpointVersion struct {
 // selected. The original times and high-water mark survive a writer change.
 type AcceptedReport struct {
 	SourceUID            types.UID         `json:"sourceUID"`
+	SourceVersion        string            `json:"sourceVersion"`
 	Seq                  int64             `json:"seq"`
 	AcceptedAt           time.Time         `json:"acceptedAt"`
 	CheckpointCapable    bool              `json:"checkpointCapable"`
@@ -113,6 +114,7 @@ type AcceptedReport struct {
 	CheckpointAcceptedAt time.Time         `json:"checkpointAcceptedAt,omitzero"`
 	AckRequestID         string            `json:"ackRequestID,omitempty"`
 	AckControlUID        types.UID         `json:"ackControlUID,omitempty"`
+	AckControlVersion    string            `json:"ackControlVersion,omitempty"`
 }
 
 type DecisionPhase string
@@ -277,13 +279,14 @@ func validReport(h Hold) bool {
 	if r == (AcceptedReport{}) {
 		return true
 	}
-	return validUID(r.SourceUID) && h.Pod.UID != "" && !h.PermittedAt.IsZero() && r.Seq > 0 &&
+	return validUID(r.SourceUID) && r.SourceVersion != "" && h.Pod.UID != "" && !h.PermittedAt.IsZero() && r.Seq > 0 &&
 		!r.AcceptedAt.Before(h.PermittedAt) && r.Step >= 0 && r.ActiveMillis >= 0 && r.RestoreMillis >= 0 &&
 		((v == (CheckpointVersion{}) && r.CheckpointAcceptedAt.IsZero()) ||
 			(v.Attempt == h.Key.Number && v.Sequence > 0 && v.Step >= 0 && v.Step <= r.Step &&
 				v.ActiveMillis >= 0 && v.ActiveMillis <= r.ActiveMillis && v.WriteMillis >= 0 &&
 				!r.CheckpointAcceptedAt.Before(h.PermittedAt) && !r.CheckpointAcceptedAt.After(r.AcceptedAt))) &&
-		((r.AckRequestID == "" && r.AckControlUID == "") || (r.AckRequestID != "" && validUID(r.AckControlUID) && v.Sequence > 0))
+		((r.AckRequestID == "" && r.AckControlUID == "" && r.AckControlVersion == "") ||
+			(r.AckRequestID != "" && validUID(r.AckControlUID) && r.AckControlVersion != "" && v.Sequence > 0))
 }
 
 func validFacts(h Hold) bool {

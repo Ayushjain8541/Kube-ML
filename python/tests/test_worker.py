@@ -106,6 +106,19 @@ def test_checkpoint_ack_only_after_commit(worker):
     assert cluster.current["checkpoint"]["sequence"] == 2
 
 
+def test_worker_commit_is_not_report_evidence_until_reported(worker):
+    worker, cluster = worker
+    cluster.request("freeze")
+    worker.poll()
+    before = cluster.current.copy()
+
+    worker.checkpoint(Version(2, 1), 8, 80, lambda path: (path / "state").write_bytes(b"snapshot"))
+
+    restored = worker.store.restore_latest(allow_older=False, required=True)
+    assert (restored / "state").read_bytes() == b"snapshot"
+    assert cluster.current == before and "checkpoint" not in cluster.current and "ackRequestId" not in cluster.current
+
+
 def test_report_conflict_rereads_resource_version_and_uses_newer_sequence(worker):
     worker, cluster = worker
     cluster.conflict_seq = 12

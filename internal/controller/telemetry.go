@@ -86,7 +86,7 @@ func acceptParsed(current ReportState, w wireReport, receivedAt time.Time) (Repo
 	}
 	r.Seq, r.AcceptedAt = w.Seq, receivedAt.UTC()
 	r.Step, r.ActiveMillis, r.RestoreMillis, r.CheckpointCapable = *w.Step, *w.ActiveMillis, *w.RestoreMillis, *w.CheckpointCapable
-	r.AckRequestID, r.AckControlUID = "", ""
+	r.AckRequestID, r.AckControlUID, r.AckControlVersion = "", "", ""
 	return ReportState{Report: r}, true
 }
 
@@ -106,13 +106,6 @@ func (s *Scheduler) ingestTelemetry(ctx context.Context, snap ledger.Snapshot) (
 		if err != nil {
 			return snap, err
 		}
-		if sample.Request != nil && snap.State.Decision == nil {
-			// An abort may have been committed just before a leader lost
-			// authority. Retract its obsolete request on the new tenure too.
-			if err := s.attempts.SyncCheckpointRequest(ctx, key, s.now()); err != nil && !errors.Is(err, execution.ErrUnauthorized) {
-				return snap, err
-			}
-		}
 		if sample.ReportUID == "" || hold.Report.SourceUID != "" && hold.Report.SourceUID != sample.ReportUID {
 			continue
 		}
@@ -129,13 +122,13 @@ func (s *Scheduler) ingestTelemetry(ctx context.Context, snap ledger.Snapshot) (
 			continue
 		}
 		next := accepted.Report
-		next.SourceUID = sample.ReportUID
+		next.SourceUID, next.SourceVersion = sample.ReportUID, sample.ReportVersion
 		if d := snap.State.Decision; d != nil && d.Phase == ledger.DecisionGrace && ackMatches(d, sample, w, received) {
 			for i, victim := range d.Victims {
 				if victim.Key == key && w.Checkpoint.Sequence > d.Baselines[i] &&
 					(w.Checkpoint.Sequence > hold.Report.Checkpoint.Sequence ||
-						hold.Report.AckRequestID == d.ID && hold.Report.AckControlUID == sample.ControlUID) {
-					next.AckRequestID, next.AckControlUID = d.ID, sample.ControlUID
+						hold.Report.AckRequestID == d.ID && hold.Report.AckControlUID == sample.ControlUID && hold.Report.AckControlVersion == sample.ControlVersion) {
+					next.AckRequestID, next.AckControlUID, next.AckControlVersion = d.ID, sample.ControlUID, sample.ControlVersion
 					break
 				}
 			}
@@ -156,22 +149,26 @@ func ackMatches(d *ledger.Decision, sample execution.ReportSample, w wireReport,
 		w.AckRequestID == d.ID && w.Checkpoint != nil
 }
 
-// currentAck revalidates both objects on consumption. A newer, removed or
-// rewritten report can't inherit the previously accepted acknowledgement.
-func (s *Scheduler) currentAck(ctx context.Context, d *ledger.Decision, hold ledger.Hold, baseline int64) (bool, error) {
+func acceptedAck(d *ledger.Decision, hold ledger.Hold, baseline int64) bool {
 	r := hold.Report
-	if r.AckRequestID != d.ID || r.Checkpoint.Sequence <= baseline || !r.AcceptedAt.Before(d.Deadline) {
-		return false, nil
-	}
-	sample, err := s.attempts.ReadReportForAck(ctx, hold.Key)
-	if errors.Is(err, execution.ErrUnauthorized) {
-		return false, nil
-	}
+	return r.AckRequestID == d.ID && r.Checkpoint.Sequence > baseline && r.AcceptedAt.Before(d.Deadline)
+}
+
+// currentAcks corroborates the whole set at one observation boundary, not at
+// separate points in time per victim. Receipt revisions bind the exact bytes
+// that passed telemetry acceptance even if a later write repeats those bytes.
+func (s *Scheduler) currentAcks(ctx context.Context, d *ledger.Decision, holds map[ledger.AttemptKey]ledger.Hold) (bool, error) {
+	samples, err := s.attempts.ReadAcknowledgementReports(ctx, d, holds)
 	if err != nil {
 		return false, err
 	}
-	w, ok := parseReport([]byte(sample.Raw), hold.Key)
-	return ok && ackMatches(d, sample, w, s.now()) && sample.ControlUID == r.AckControlUID && sample.ReportUID == r.SourceUID &&
-		w.Seq == r.Seq && *w.Checkpoint == r.Checkpoint && *w.Step == r.Step && *w.ActiveMillis == r.ActiveMillis &&
-		*w.RestoreMillis == r.RestoreMillis && *w.CheckpointCapable == r.CheckpointCapable, nil
+	for _, victim := range d.Victims {
+		sample, r := samples[victim.Key], holds[victim.Key].Report
+		if sample.ReportUID != r.SourceUID || sample.ReportVersion != r.SourceVersion ||
+			sample.ControlUID != r.AckControlUID || sample.ControlVersion != r.AckControlVersion ||
+			sample.Request == nil || sample.Request.ID != d.ID || sample.Request.Deadline.Location() != time.UTC || !sample.Request.Deadline.Equal(d.Deadline) {
+			return false, nil
+		}
+	}
+	return true, nil
 }

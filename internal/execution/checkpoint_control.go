@@ -3,38 +3,36 @@ package execution
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"kubeml.dev/scheduler/internal/ledger"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// AutomaticRequestPrefix reserves these control request IDs for the
+// namespace scheduler. Manual requests must use a different prefix.
+const AutomaticRequestPrefix = "auto-"
+
 // ReportSample reads the worker-owned report before the controller-owned
 // control. They aren't atomic: a consumer must match both to durable intent.
 // An absent or untrusted child supplies no report or acknowledgement.
 type ReportSample struct {
-	Raw                   string
-	ReportUID, ControlUID types.UID
-	Request               *CheckpointRequest
+	Raw                           string
+	ReportUID, ControlUID         types.UID
+	ReportVersion, ControlVersion string
+	Request                       *CheckpointRequest
 }
 
 func (a *Attempts) ReadReport(ctx context.Context, key ledger.AttemptKey) (ReportSample, error) {
-	return a.readReport(ctx, key, false)
-}
-
-// ReadReportForAck rejects a report that changed across the control read.
-// The matching resourceVersions give the controller a consistent observation
-// of the report and request, without pretending the objects update atomically.
-func (a *Attempts) ReadReportForAck(ctx context.Context, key ledger.AttemptKey) (ReportSample, error) {
-	return a.readReport(ctx, key, true)
-}
-
-func (a *Attempts) readReport(ctx context.Context, key ledger.AttemptKey, verify bool) (ReportSample, error) {
 	_, h, err := a.lookup(ctx, key)
 	if err != nil || h.PermittedAt.IsZero() || !h.DrainStartedAt.IsZero() {
 		return ReportSample{}, err
@@ -45,28 +43,65 @@ func (a *Attempts) readReport(ctx context.Context, key ledger.AttemptKey, verify
 	}
 	var report corev1.ConfigMap
 	ok, err := a.get(ctx, a.key(ReportName(key)), &report)
-	if err != nil || !ok || !report.DeletionTimestamp.IsZero() || !wireLabelsMatch(&report, key) ||
-		!ownedBy(&report, h.NativeJob, batchv1.SchemeGroupVersion.String(), "Job") {
+	if err != nil || !ok || !attemptConfigMap(&report, h) {
 		return ReportSample{}, err
 	}
-	sample := ReportSample{Raw: report.Data[ReportDataKey], ReportUID: report.UID}
 	cm, err := a.control(ctx, h)
-	if err != nil || cm == nil || !cm.DeletionTimestamp.IsZero() || cm.Annotations[drainMarker] != "" {
-		return sample, err
+	return reportSample(h, &report, cm), err
+}
+
+// ReadAcknowledgementReports takes one most-recent namespaced LIST for all
+// exact victim reports and controls. No cached or RV=0 read is sufficient:
+// corroborating victims independently could accept a set that never coexisted.
+func (a *Attempts) ReadAcknowledgementReports(ctx context.Context, d *ledger.Decision, holds map[ledger.AttemptKey]ledger.Hold) (map[ledger.AttemptKey]ReportSample, error) {
+	uids := make([]string, 0, len(d.Victims))
+	for _, v := range d.Victims {
+		uids = append(uids, string(v.Key.JobUID))
 	}
-	ctl, err := readControl(cm, key)
-	if err != nil || ctl.PermitPodUID != h.Pod.UID {
-		return sample, nil
+	filter, err := labels.NewRequirement(JobUIDLabel, selection.In, uids)
+	if err != nil {
+		return nil, err
 	}
-	if verify {
-		var latest corev1.ConfigMap
-		ok, err := a.get(ctx, client.ObjectKeyFromObject(&report), &latest)
-		if err != nil || !ok || latest.UID != report.UID || latest.ResourceVersion != report.ResourceVersion {
-			return ReportSample{}, err
+	var list corev1.ConfigMapList
+	if err := a.live.List(ctx, &list, client.InNamespace(a.namespace), client.MatchingLabelsSelector{
+		Selector: labels.NewSelector().Add(*filter),
+	}); err != nil {
+		return nil, err
+	}
+	if list.ResourceVersion == "" || list.Continue != "" {
+		return nil, fmt.Errorf("checkpoint acknowledgement requires one complete ConfigMap snapshot")
+	}
+	byName := make(map[string]*corev1.ConfigMap, len(list.Items))
+	for i := range list.Items {
+		cm := &list.Items[i]
+		byName[cm.Name] = cm
+	}
+	out := make(map[ledger.AttemptKey]ReportSample, len(d.Victims))
+	for _, v := range d.Victims {
+		report, ctl := byName[ReportName(v.Key)], byName[ControlName(v.Key)]
+		h := holds[v.Key]
+		if attemptConfigMap(report, h) {
+			out[v.Key] = reportSample(h, report, ctl)
 		}
 	}
-	sample.ControlUID, sample.Request = cm.UID, ctl.CheckpointRequest
-	return sample, nil
+	return out, nil
+}
+
+func attemptConfigMap(cm *corev1.ConfigMap, h ledger.Hold) bool {
+	return cm != nil && cm.DeletionTimestamp.IsZero() && wireLabelsMatch(cm, h.Key) &&
+		ownedBy(cm, h.NativeJob, batchv1.SchemeGroupVersion.String(), "Job")
+}
+
+func reportSample(h ledger.Hold, report, cm *corev1.ConfigMap) ReportSample {
+	sample := ReportSample{Raw: report.Data[ReportDataKey], ReportUID: report.UID, ReportVersion: report.ResourceVersion}
+	if !attemptConfigMap(cm, h) || cm.Annotations[drainMarker] != "" {
+		return sample
+	}
+	ctl, err := readControl(cm, h.Key)
+	if err == nil && ctl.PermitPodUID == h.Pod.UID {
+		sample.ControlUID, sample.ControlVersion, sample.Request = cm.UID, cm.ResourceVersion, ctl.CheckpointRequest
+	}
+	return sample
 }
 
 // ObserveRunning uses the exact authorized Job, Pod and Node identities.
@@ -100,9 +135,9 @@ func (a *Attempts) observeRunning(ctx context.Context, h ledger.Hold) (Observati
 	return obs, nil
 }
 
-// SyncCheckpointRequest publishes only the current decision's request and
-// removes obsolete requests. No caller can invent a request through this API.
-func (a *Attempts) SyncCheckpointRequest(ctx context.Context, key ledger.AttemptKey, now time.Time) error {
+// PublishAutomaticRequest only publishes the durable current GRACE request.
+// It cannot replace a manual request or publish to an unrunnable parent.
+func (a *Attempts) PublishAutomaticRequest(ctx context.Context, key ledger.AttemptKey, now time.Time) error {
 	_, h, err := a.lookup(ctx, key)
 	if err != nil || h.PermittedAt.IsZero() || !h.DrainStartedAt.IsZero() {
 		return err
@@ -119,20 +154,64 @@ func (a *Attempts) SyncCheckpointRequest(ctx context.Context, key ledger.Attempt
 	if err != nil {
 		return err
 	}
-	var desired *CheckpointRequest
-	if d := s.State.Decision; d != nil && d.Phase == ledger.DecisionGrace && d.Expiry != "" && now.Before(d.Deadline) {
-		for _, victim := range d.Victims {
-			if victim.Key == key {
-				desired = &CheckpointRequest{ID: d.ID, Deadline: d.Deadline}
-				break
+	d := s.State.Decision
+	if !automaticRequestFor(d, key) || !now.Before(d.Deadline) {
+		return nil
+	}
+	if current := ctl.CheckpointRequest; current != nil {
+		if current.ID != d.ID {
+			return nil // leave other IDs to their respective cleanup paths
+		}
+		if current.Deadline.Equal(d.Deadline) && current.Deadline.Location() == time.UTC {
+			return nil
+		}
+	}
+	ctl.CheckpointRequest = &CheckpointRequest{ID: d.ID, Deadline: d.Deadline}
+	return a.writeCheckpointControl(ctx, cm, ctl)
+}
+
+// RemoveStaleAutomaticRequest withdraws only the observed obsolete automatic
+// request by exact UID/RV. Cleanup doesn't need a runnable parent and neither
+// grants a permit nor reinstates a request after a restart.
+func (a *Attempts) RemoveStaleAutomaticRequest(ctx context.Context, key ledger.AttemptKey) error {
+	_, h, err := a.lookup(ctx, key)
+	if err != nil || h.PermittedAt.IsZero() {
+		return err
+	}
+	cm, err := a.control(ctx, h)
+	if err != nil || cm == nil || !cm.DeletionTimestamp.IsZero() {
+		return err
+	}
+	ctl, err := readControl(cm, key)
+	if err != nil || ctl.CheckpointRequest == nil || !strings.HasPrefix(ctl.CheckpointRequest.ID, AutomaticRequestPrefix) {
+		return nil
+	}
+	s, live, err := a.lookup(ctx, key)
+	if err != nil {
+		return err
+	}
+	if live.NativeJob != h.NativeJob || live.Pod != h.Pod {
+		return ledger.ErrConflict
+	}
+	if d := s.State.Decision; automaticRequestFor(d, key) && ctl.CheckpointRequest.ID == d.ID {
+		return nil
+	}
+	ctl.CheckpointRequest = nil
+	return a.writeCheckpointControl(ctx, cm, ctl)
+}
+
+func automaticRequestFor(d *ledger.Decision, key ledger.AttemptKey) bool {
+	if d != nil && d.Phase == ledger.DecisionGrace && d.Expiry != "" && strings.HasPrefix(d.ID, AutomaticRequestPrefix) {
+		for _, v := range d.Victims {
+			if v.Key == key {
+				return true
 			}
 		}
 	}
-	if desired == nil && ctl.CheckpointRequest == nil || desired != nil && ctl.CheckpointRequest != nil &&
-		desired.ID == ctl.CheckpointRequest.ID && desired.Deadline.Equal(ctl.CheckpointRequest.Deadline) && ctl.CheckpointRequest.Deadline.Location() == time.UTC {
-		return nil
-	}
-	ctl.CheckpointRequest = desired
+	return false
+}
+
+func (a *Attempts) writeCheckpointControl(ctx context.Context, cm *corev1.ConfigMap, ctl Control) error {
 	raw, err := json.Marshal(ctl)
 	if err != nil {
 		return err

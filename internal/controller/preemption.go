@@ -51,21 +51,16 @@ func (p Preemption) Advance(ctx context.Context, snap ledger.Snapshot, now time.
 	}
 	job, queue := v.incoming(d)
 	if job == nil || queue.Generation != d.QueueGeneration || !stillNeedsVictims(v, d, now) {
-		return time.Millisecond, p.abort(ctx, snap, job, "PreemptionNoLongerFeasible", now)
+		return time.Millisecond, p.abort(ctx, snap, job, "PreemptionNoLongerFeasible")
 	}
 	allCommitted, allAck := true, true
 	for i, victim := range d.Victims {
 		h := snap.State.Holds[victim.Key]
 		allCommitted = allCommitted && hasCheckpoint(v.jobs[victim.Key.JobUID], h)
-		if allAck && d.Expiry != "" && now.Before(d.Deadline) {
-			allAck, err = s.currentAck(ctx, d, h, d.Baselines[i])
-			if err != nil {
-				return 0, err
-			}
-		}
+		allAck = allAck && acceptedAck(d, h, d.Baselines[i])
 	}
-	// Report and control are separate live requests. Consult the clock again
-	// after consuming them; an expired acknowledgement never authorizes STOP.
+	// No ConfigMap LIST is needed for immediate mode, expiry fallback, or a
+	// victim set without durable acknowledgement receipts for every member.
 	now = s.now().UTC()
 	expired := !now.Before(d.Deadline)
 	ready := (d.Expiry == "" && allCommitted) || (d.Expiry != "" && !expired && allAck) ||
@@ -74,9 +69,21 @@ func (p Preemption) Advance(ctx context.Context, snap ledger.Snapshot, now time.
 		if err := p.confirmParents(ctx, v, d); err != nil {
 			return 0, err
 		}
-		if d.Expiry != "" && !expired && !s.now().Before(d.Deadline) {
-			return time.Millisecond, nil
+		if d.Expiry != "" && !expired {
+			if !s.now().Before(d.Deadline) {
+				return time.Millisecond, nil
+			}
+			ready, err = s.currentAcks(ctx, d, snap.State.Holds)
+			if err != nil {
+				return 0, err
+			}
+			now = s.now().UTC()
+			if !now.Before(d.Deadline) {
+				return time.Millisecond, nil
+			}
 		}
+	}
+	if ready {
 		next := *d
 		next.Phase = ledger.DecisionStop
 		snap.State.Decision = &next
@@ -86,11 +93,11 @@ func (p Preemption) Advance(ctx context.Context, snap ledger.Snapshot, now time.
 		return time.Millisecond, s.projectDecision(ctx, job, queue, &next, "WaitingForDrain", now)
 	}
 	if expired || d.Expiry == "" {
-		return time.Millisecond, p.abort(ctx, snap, job, "CheckpointGraceExpired", now)
+		return time.Millisecond, p.abort(ctx, snap, job, "CheckpointGraceExpired")
 	}
 	var problems error
 	for _, victim := range d.Victims {
-		problems = errors.Join(problems, s.attempts.SyncCheckpointRequest(ctx, victim.Key, now))
+		problems = errors.Join(problems, s.attempts.PublishAutomaticRequest(ctx, victim.Key, now))
 	}
 	return min(observationInterval, max(time.Millisecond, d.Deadline.Sub(s.now()))), problems
 }
@@ -158,7 +165,7 @@ func changedSubject(err error) error {
 	return err
 }
 
-func (p Preemption) abort(ctx context.Context, snap ledger.Snapshot, job *api.TrainingJob, reason string, now time.Time) error {
+func (p Preemption) abort(ctx context.Context, snap ledger.Snapshot, job *api.TrainingJob, reason string) error {
 	s := p.scheduler
 	d := snap.State.Decision
 	snap.State.Decision = nil
@@ -167,7 +174,7 @@ func (p Preemption) abort(ctx context.Context, snap ledger.Snapshot, job *api.Tr
 	}
 	var problems error
 	for _, victim := range d.Victims {
-		if err := s.attempts.SyncCheckpointRequest(ctx, victim.Key, now); err != nil && !errors.Is(err, execution.ErrUnauthorized) {
+		if err := s.attempts.RemoveStaleAutomaticRequest(ctx, victim.Key); err != nil && !errors.Is(err, execution.ErrUnauthorized) {
 			problems = errors.Join(problems, err)
 		}
 	}
@@ -177,6 +184,21 @@ func (p Preemption) abort(ctx context.Context, snap ledger.Snapshot, job *api.Tr
 		job.Status.ObservedGeneration = job.Generation
 		if !reflect.DeepEqual(*before, job.Status) {
 			problems = errors.Join(problems, s.live.Status().Update(ctx, job))
+		}
+	}
+	return problems
+}
+
+// Retract abandoned automatic requests even on a takeover with a different
+// decision. Cleanup is independent of starting/observing the attempt.
+func (s *Scheduler) pruneCheckpointRequests(ctx context.Context, snap ledger.Snapshot) error {
+	var problems error
+	for key, h := range snap.State.Holds {
+		if h.PermittedAt.IsZero() {
+			continue
+		}
+		if err := s.attempts.RemoveStaleAutomaticRequest(ctx, key); err != nil && !errors.Is(err, execution.ErrUnauthorized) {
+			problems = errors.Join(problems, err)
 		}
 	}
 	return problems
@@ -251,6 +273,8 @@ func (s *Scheduler) projectVictim(ctx context.Context, d *ledger.Decision, key l
 			meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: api.ConditionQueued, Status: metav1.ConditionTrue,
 				ObservedGeneration: job.Generation, Reason: "Preempted", Message: "Worker drained after voluntary preemption"})
 		}
+		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: api.ConditionAdmitted, Status: metav1.ConditionFalse,
+			ObservedGeneration: job.Generation, Reason: "Drained", Message: "The native attempt was voluntarily retired"})
 		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: api.ConditionRunning, Status: metav1.ConditionFalse,
 			ObservedGeneration: job.Generation, Reason: "Drained", Message: "The worker is no longer executing"})
 		meta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{Type: api.ConditionPreempting, Status: metav1.ConditionFalse,
@@ -274,7 +298,7 @@ func (s *Scheduler) projectVictim(ctx context.Context, d *ledger.Decision, key l
 func (s *Scheduler) propose(ctx context.Context, snap ledger.Snapshot, v namespaceView, choice policy.Decision, now time.Time) error {
 	j := v.jobs[choice.IncomingUID]
 	q := v.queues[j.Spec.QueueName]
-	d := &ledger.Decision{ID: string(uuid.NewUUID()), Incoming: ledger.AttemptIdentity{Key: nextAttempt(j), JobName: j.Name},
+	d := &ledger.Decision{ID: execution.AutomaticRequestPrefix + string(uuid.NewUUID()), Incoming: ledger.AttemptIdentity{Key: nextAttempt(j), JobName: j.Name},
 		Phase: ledger.DecisionGrace, Deadline: now.Add(time.Duration(q.Spec.GraceSeconds) * time.Second).UTC(), Reason: choice.Reason,
 		Queue: ledger.ObjectIdentity{Name: q.Name, UID: q.UID}, IncomingGeneration: j.Generation, QueueGeneration: q.Generation,
 		Policy: q.Spec.Policy, CooldownSeconds: q.Spec.CooldownSeconds, CostFallback: choice.Loss.UsedFallback,

@@ -48,6 +48,8 @@ rules:
   # Kubernetes RBAC cannot match dynamically generated resource-name prefixes.
   # The controller needs these verbs to create attempt ConfigMaps and delegate
   # a strict named subset to workers; it has no bind/escalate permission.
+  # A namespaced, label-filtered list corroborates all victim controls/reports
+  # at the same revision; individual reads cannot provide that snapshot.
   # Infrastructure operators write kubeml-fences data["fences.json"] as
   # {"<exact Node UID>":{"fencedAt":"<UTC RFC3339 timestamp>","evidence":"<confirmed isolation evidence>"}}.
   # A fence attests the infrastructure can no longer run that Node's workloads.
@@ -56,7 +58,7 @@ rules:
   # name for another kubelet until the affected Pod objects have been drained.
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "create", "update", "patch"]
+    verbs: ["get", "list", "create", "update", "patch"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["roles", "rolebindings"]
     verbs: ["get", "create"]

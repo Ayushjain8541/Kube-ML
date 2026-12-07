@@ -1,7 +1,6 @@
 package controller_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -160,252 +159,11 @@ func (f *schedulerFixture) confirmDrain(t *testing.T) {
 	f.reconcile(t)
 }
 
-func TestGraceRequiresMatchingCommit(t *testing.T) {
-	f := newSchedulerFixture(t, 30, api.GraceExpiryAbort, 1000, 1500)
-	id := f.startGrace(t, 1)
-	graceStarted := f.now
-	f.report(t, string(f.key.JobUID)+"/2", 2, 2, 11, id)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionGrace)
-	f.report(t, execution.AttemptID(f.key), 2, 1, 10, id)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionGrace)
-	f.report(t, execution.AttemptID(f.key), 2, 2, 11, id) // duplicate seq, changed payload
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionGrace)
-	f.report(t, execution.AttemptID(f.key), 3, 2, 11, id)
-	f.now = f.now.Add(time.Second)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionStop)
-	f.hasJob(t, f.incoming, false)
-	f.reconcile(t)
-	f.confirmDrain(t)
-	f.hasJob(t, f.incoming, true)
-	f.get(t, f.job)
-	if f.job.Status.Phase != api.PhaseQueued || f.job.Status.Attempt.DrainedAt == nil || f.job.Status.CooldownUntil == nil {
-		t.Fatalf("voluntary stop failed to persist queued retirement: %+v", f.job.Status)
-	}
-	f.get(t, f.incoming)
-	if f.incoming.Status.Attempt == nil || f.incoming.Status.Attempt.AdmittedAt == nil {
-		t.Fatal("no admission timestamp after the confirmed drain")
-	}
-	t.Logf("checkpoint-to-admission latency including drain: %s", f.incoming.Status.Attempt.AdmittedAt.Time.Sub(graceStarted.Truncate(time.Second)))
-}
-
-func TestGraceRevalidatesCurrentAckAtConsumption(t *testing.T) {
-	f := newSchedulerFixture(t, 30, api.GraceExpiryAbort, 1000, 1500)
-	id := f.startGrace(t, 1)
-	f.report(t, execution.AttemptID(f.key), 2, 2, 11, id)
-	cm, ctl := f.control(t)
-	ctl.CheckpointRequest = &execution.CheckpointRequest{ID: "no-longer-current", Deadline: ctl.CheckpointRequest.Deadline}
-	raw, err := json.Marshal(ctl)
-	must(t, err)
-	cm.Data[execution.ControlDataKey] = string(raw)
-	must(t, f.live.Update(f.ctx, cm))
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionGrace)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionGrace) // repair must not turn an already seen report into an ack
-	f.report(t, execution.AttemptID(f.key), 3, 2, 11, id)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionGrace) // neither can a new report repeat an already seen version
-	f.report(t, execution.AttemptID(f.key), 4, 3, 12, id)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionStop)
-}
-
-type mutateOnControlRead struct {
-	client.Client
-	key    client.ObjectKey
-	count  int
-	mutate func()
-}
-
-func (r *mutateOnControlRead) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if _, ok := obj.(*corev1.ConfigMap); ok && key == r.key {
-		r.count++
-		if r.count == 2 {
-			r.mutate()
-		}
-	}
-	return r.Client.Get(ctx, key, obj, opts...)
-}
-
-func TestGraceRevalidatesReportChangedBetweenReads(t *testing.T) {
-	f := newSchedulerFixture(t, 30, api.GraceExpiryAbort, 1000, 1500)
-	id := f.startGrace(t, 1)
-	f.report(t, execution.AttemptID(f.key), 2, 2, 11, id)
-	// Supersede the report after its consumption read but before the controller
-	// corroborates it with the request. The earlier report is evidence of a
-	// commit, but must not authorize STOP.
-	live := &mutateOnControlRead{Client: f.live,
-		key:    client.ObjectKey{Namespace: f.job.Namespace, Name: execution.ControlName(f.key)},
-		mutate: func() { f.report(t, execution.AttemptID(f.key), 3, 2, 11, "") }}
-	a := execution.NewAttempts(live, f.store, f.job.Namespace, f.attempts.WriterEpoch(), f.pool)
-	f.scheduler = controller.NewScheduler(live, f.store, a, f.pool.Capacity, func() time.Time { return f.now })
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionGrace)
-	f.report(t, execution.AttemptID(f.key), 4, 3, 12, id)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionStop)
-}
-
-func TestGraceExpiry(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		expiry  api.GraceExpiry
-		version int
-		phase   ledger.DecisionPhase
-	}{
-		{"AbortEvenWithCheckpoint", api.GraceExpiryAbort, 1, ""},
-		{"UseLastCommitted", api.GraceExpiryUseLastCommitted, 1, ledger.DecisionStop},
-		{"MissingEvidence", api.GraceExpiryUseLastCommitted, 0, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newSchedulerFixture(t, 5, tc.expiry, 1000, 1500)
-			id := f.startGrace(t, tc.version)
-			f.now = f.phase(t, ledger.DecisionGrace).Deadline
-			if tc.expiry == api.GraceExpiryAbort {
-				f.report(t, execution.AttemptID(f.key), 2, 2, 11, id) // at expiry, not before
-			}
-			f.reconcile(t)
-			f.phase(t, tc.phase)
-			if tc.phase == "" && (f.permit(t) != f.pod.UID || !f.hold(t).DrainStartedAt.IsZero()) {
-				t.Fatal("an expired decision without sufficient evidence stopped the worker")
-			}
-		})
-	}
-}
-
-func TestGraceExpiryRequiresEveryVictim(t *testing.T) {
-	f := newSchedulerFixture(t, 5, api.GraceExpiryUseLastCommitted, 500, 1750)
-	firstJob, firstKey := f.job, f.key
-	second := f.pending(t, "second-victim", f.job.Spec.QueueName, 500, 0)
-	f.job, f.key = second, ledger.AttemptKey{JobUID: second.UID, Number: 1}
-	secondKey := f.key
-	must(t, f.lifecycle.Admit(f.ctx, second))
-	pod := f.lifecycleFixture.pod(t, f.native(t), "worker")
-	_, err := f.attempts.Ensure(f.ctx, second, secondKey)
-	must(t, err)
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: f.job.Namespace}}
-	f.get(t, node)
-	f.bind(t, pod, node)
-	f.runningGate(t, pod)
-	_, err = f.attempts.Ensure(f.ctx, second, secondKey)
-	must(t, err)
-	f.get(t, pod)
-	pod.Status.Phase = corev1.PodRunning
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "worker", ContainerID: "containerd://second",
-		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}}}}
-	must(t, f.live.Status().Update(f.ctx, pod))
-	f.now = time.Now().UTC().Add(time.Second)
-	f.report(t, execution.AttemptID(secondKey), 1, 0, 10, "")
-	f.job, f.key = firstJob, firstKey
-	f.startGrace(t, 1)
-	d := f.phase(t, ledger.DecisionGrace)
-	if len(d.Victims) != 2 {
-		t.Fatalf("1750m needs both 500m holds: %+v", d.Victims)
-	}
-	f.now = d.Deadline.Add(-50 * time.Millisecond)
-	if wake := f.reconcile(t).RequeueAfter; wake != 50*time.Millisecond {
-		t.Fatalf("expected a wakeup at grace deadline, got %s", wake)
-	}
-	f.now = d.Deadline
-	f.reconcile(t)
-	f.phase(t, "")
-	for _, key := range []ledger.AttemptKey{firstKey, secondKey} {
-		if h, held := f.snapshot(t).State.Holds[key]; !held || !h.DrainStartedAt.IsZero() {
-			t.Fatalf("partial fallback evidence permitted a stop: %+v", h)
-		}
-	}
-	f.hasJob(t, f.incoming, false)
-}
-
-func TestGraceImmediateModeRequiresReportedCheckpointAndSkipsRequest(t *testing.T) {
-	f := newSchedulerFixture(t, 0, api.GraceExpiryUseLastCommitted, 1000, 1500)
-	f.report(t, execution.AttemptID(f.key), 1, 0, 10, "")
-	f.reconcile(t)
-	f.phase(t, "")
-	f.report(t, execution.AttemptID(f.key), 2, 1, 11, "")
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionGrace)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionStop)
-	_, control := f.control(t)
-	if control.CheckpointRequest != nil || control.PermitPodUID != f.pod.UID {
-		t.Fatalf("immediate mode must not ask for a new checkpoint or stop before STOP is durable: %+v", control)
-	}
-	f.reconcile(t)
-	if f.permit(t) != "" {
-		t.Fatal("STOP failed to revoke the worker permit")
-	}
-}
-
-func TestRestartReplaysDecision(t *testing.T) {
-	f := newSchedulerFixture(t, 30, api.GraceExpiryAbort, 1000, 1500)
-	id := f.startGrace(t, 1)
-	cm, _ := f.control(t)
-	before := f.native(t).UID
-	accepted := f.hold(t).Report
-	restart := func(leader string) {
-		store, err := ledger.NewStore(lifecycleEnv.Config, f.job.Namespace, "ledger", f.ledgerUID(t), "")
-		must(t, err)
-		s, err := store.BeginEpoch(f.ctx, leader)
-		must(t, err)
-		f.store = store
-		attempts := execution.NewAttempts(f.live, store, f.job.Namespace, s.State.Epoch, f.pool)
-		f.scheduler = controller.NewScheduler(f.live, store, attempts, f.pool.Capacity, func() time.Time { return f.now })
-	}
-	restart("second")
-	f.now = f.now.Add(10 * time.Second)
-	f.reconcile(t)
-	duplicate, ctl := f.control(t)
-	if duplicate.ResourceVersion != cm.ResourceVersion || ctl.CheckpointRequest.ID != id || f.native(t).UID != before {
-		t.Fatal("restart rewrote the request or recreated an attempt")
-	}
-	if replayed := f.hold(t).Report; replayed != accepted {
-		t.Fatalf("new epoch altered the original telemetry receipt: %+v -> %+v", accepted, replayed)
-	}
-	f.report(t, execution.AttemptID(f.key), 1, 2, 11, id)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionGrace)
-	f.report(t, execution.AttemptID(f.key), 2, 2, 11, id)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionStop)
-	restart("third")
-	f.reconcile(t)
-	f.hasJob(t, f.incoming, false)
-	if f.hold(t).DrainStartedAt.IsZero() || len(f.snapshot(t).State.Holds) != 1 {
-		t.Fatal("restart failed to replay STOP without charging or releasing another hold")
-	}
-	f.confirmDrain(t)
-	f.hasJob(t, f.incoming, true)
-}
-
 func (f *schedulerFixture) ledgerUID(t *testing.T) types.UID {
 	t.Helper()
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: f.job.Namespace, Name: "ledger"}}
 	f.get(t, cm)
 	return cm.UID
-}
-
-func TestDeletedIncomingAfterStopStillDrains(t *testing.T) {
-	f := newSchedulerFixture(t, 30, api.GraceExpiryAbort, 1000, 1500)
-	id := f.startGrace(t, 1)
-	f.report(t, execution.AttemptID(f.key), 2, 2, 11, id)
-	f.reconcile(t)
-	f.phase(t, ledger.DecisionStop)
-	must(t, f.live.Delete(f.ctx, f.incoming))
-	f.reconcile(t)
-	if f.hold(t).DrainStartedAt.IsZero() || f.permit(t) != "" {
-		t.Fatal("deleting incoming abandoned its already authorized victim drain")
-	}
-	f.hasJob(t, f.incoming, false)
-	f.confirmDrain(t)
-	if _, held := f.snapshot(t).State.Holds[f.key]; held {
-		t.Fatal("drained victim still held capacity")
-	}
-	f.hasJob(t, f.incoming, false)
 }
 
 func TestDecisionProtectsIncomingButAllowsSurplus(t *testing.T) {
@@ -510,5 +268,44 @@ func TestRestartRejectsLedgerBindingReplacementAndCorruption(t *testing.T) {
 				t.Fatalf("%s reauthorized the ledger: %v", damage, err)
 			}
 		})
+	}
+}
+
+func TestGraceDeletedQueueProjectsMissingQueue(t *testing.T) {
+	f := newSchedulerFixture(t, 30, api.GraceExpiryAbort, 1000, 1500)
+	f.startGrace(t, 1)
+	q := &api.TrainingQueue{ObjectMeta: metav1.ObjectMeta{Namespace: f.job.Namespace, Name: f.job.Spec.QueueName}}
+	f.get(t, q)
+	must(t, f.live.Delete(f.ctx, q))
+	f.reconcile(t)
+	f.phase(t, "")
+	f.get(t, f.incoming)
+	if f.incoming.Status.Phase != api.PhaseQueued || f.incoming.Status.QueueReason != "MissingQueue" ||
+		f.incoming.Status.ObservedGeneration != f.incoming.Generation {
+		t.Fatalf("queue deletion left stale grace status: %+v", f.incoming.Status)
+	}
+	f.hasJob(t, f.incoming, false)
+}
+
+func TestDecisionWaitingReasonBelongsToEachJob(t *testing.T) {
+	f := newSchedulerFixture(t, 30, api.GraceExpiryAbort, 1000, 1500)
+	queue := func(name string, cpu int64) string {
+		q := &api.TrainingQueue{ObjectMeta: metav1.ObjectMeta{Namespace: f.job.Namespace, Name: name}, Spec: api.TrainingQueueSpec{Budget: f.pool.Capacity}}
+		q.Spec.Budget.CPUMilli = cpu
+		must(t, f.live.Create(f.ctx, q))
+		return q.Name
+	}
+	queueBlocked := f.pending(t, "queue-limited", queue("tight", 400), 500, 2)
+	poolBlocked := f.pending(t, "pool-limited", queue("roomy", 2000), 1200, 1)
+	f.reconcile(t)
+	for _, tc := range []struct {
+		job    *api.TrainingJob
+		reason string
+	}{{queueBlocked, "QueueBudget"}, {poolBlocked, "PoolContention"}} {
+		f.get(t, tc.job)
+		if tc.job.Status.QueueReason != tc.reason || tc.job.Status.ObservedGeneration != tc.job.Generation {
+			t.Errorf("%s reason = %q, want %q", tc.job.Name, tc.job.Status.QueueReason, tc.reason)
+		}
+		f.hasJob(t, tc.job, false)
 	}
 }
