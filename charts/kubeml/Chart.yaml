@@ -2,6 +2,6 @@ apiVersion: v2
 name: kubeml
 description: Namespace-scoped checkpoint-aware ML workload scheduler
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 1.0.0
+appVersion: "1.0.0"
 kubeVersion: ">=1.34.0-0"

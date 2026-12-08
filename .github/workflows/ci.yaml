@@ -27,8 +27,9 @@ jobs:
       - run: helm lint charts/kubeml --set 'pool.nodeSelector.dedicated=kubeml'
       - run: helm template contract charts/kubeml --include-crds --set 'pool.nodeSelector.dedicated=kubeml' >/dev/null
       - run: make test-envtest PKG=./api/v1alpha1 RUN='^TestAPIServerValidation$'
-      - run: make test-envtest PKG=./internal/controller RUN='^Test(GraceRequiresMatchingCommit|GraceExpiry|PlacementTimeoutDrainsAndBacksOff|RecoveryExitReasonsAndRequiredRestore|ReportFinalizerCannotBlockForegroundRetirement|ManualSuspendNeedsCheckpoint|CancelAndDeleteDrain|SchedulerObservesDurablePreemptionOnce|SchedulerObservesRestoreReportOnce)$'
-      - run: go test -count=1 ./cmd/controller ./internal/{execution,cli,observability}
+      - run: make test-envtest PKG=./internal/ledger
+      - run: make test-envtest PKG=./internal/controller RUN='^Test(GraceRequiresMatchingCommit|GraceExpiry|PlacementTimeoutDrainsAndBacksOff|RecoveryExitReasonsAndRequiredRestore|ReportFinalizerCannotBlockForegroundRetirement|ManualSuspendNeedsCheckpoint|CancelAndDeleteDrain|SchedulerObservesDurablePreemptionOnce|SchedulerObservesRestoreReportOnce|MissingPodOnLostNodeIsNotStopProof(ForDrainingDuplicate)?|DeletedIncomingAfterStopStillDrains|RecoveryNodeLossWaitsForExactFence)$'
+      - run: go test -count=1 ./cmd/controller ./internal/{execution,cli,observability,policy}
   worker:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -43,6 +44,7 @@ jobs:
         env:
           HF_HUB_OFFLINE: '1'
           TRANSFORMERS_OFFLINE: '1'
+      - run: python -m pytest -q bench/test_metrics.py bench/test_replay.py bench/test_verify_results.py
   kind:
     runs-on: ubuntu-24.04
     timeout-minutes: 25

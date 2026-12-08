@@ -4,7 +4,7 @@ metadata:
   name: lora-demo
 spec:
   queueName: checkpoint-aware
-  image: kubeml-lora:1.0.0
+  image: ghcr.io/ayushjain8541/kube-ml-lora:1.0.0
   command: [python, /app/train.py]
   args: ["--steps", "300", "--seed", "19", "--checkpoint-every", "10", "--step-delay-ms", "100"]
   resources:

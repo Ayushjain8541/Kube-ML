@@ -1,0 +1,436 @@
+{
+  "gpu": "unvalidated",
+  "policies": {
+    "FIFO": {
+      "passed": 5,
+      "failed_seeds": [],
+      "per_seed": {
+        "budget_violation_transitions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_s": {
+          "median": 0.36382755899999997,
+          "min": 0.3433673139999999,
+          "max": 0.415826238
+        },
+        "crash_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "duplicate_admissions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "fallback_decisions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "makespan_s": {
+          "median": 154.06131768226624,
+          "min": 152.86348700523376,
+          "max": 155.99236416816711
+        },
+        "p0_slowdown_p50": {
+          "median": 1.8678556097314714,
+          "min": 1.815558671951294,
+          "max": 1.8971578034948795
+        },
+        "p0_wait_p50_s": {
+          "median": 30.055763125419617,
+          "min": 28.777333617210388,
+          "max": 30.57416546344757
+        },
+        "p0_wait_p95_s": {
+          "median": 60.91477680206299,
+          "min": 59.132914304733276,
+          "max": 62.001901149749756
+        },
+        "p100_slowdown_p50": {
+          "median": 12.253583669662476,
+          "min": 10.420131087303162,
+          "max": 13.02738106250763
+        },
+        "p100_wait_p50_s": {
+          "median": 26.184734344482422,
+          "min": 23.255728721618652,
+          "max": 27.533855199813843
+        },
+        "p100_wait_p95_s": {
+          "median": 42.19300961494446,
+          "min": 39.09720277786255,
+          "max": 43.34724235534668
+        },
+        "partial_steps": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "placement_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "preemptions": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "productive_cpu_utilization": {
+          "median": 0.6297137689120077,
+          "min": 0.6220193013431529,
+          "max": 0.6355943028160705
+        },
+        "recomputed_steps": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "recoveries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "recovery_s": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "stop_authorizations": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "successful_jobs": {
+          "median": 12,
+          "min": 12,
+          "max": 12
+        },
+        "urgent_p50_s": {
+          "median": 17.22924566268921,
+          "min": 14.42895221710205,
+          "max": 18.38340425491333
+        },
+        "urgent_p95_s": {
+          "median": 42.19300961494446,
+          "min": 39.09720277786255,
+          "max": 43.34724235534668
+        },
+        "useful_cpu_core_s": {
+          "median": 194.06018718149997,
+          "min": 193.65538827074997,
+          "max": 194.31832289825002
+        },
+        "waste_cpu_core_s": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "worker_running_s": {
+          "median": 303.0,
+          "min": 301.0,
+          "max": 308.0
+        }
+      }
+    },
+    "PriorityOnly": {
+      "passed": 5,
+      "failed_seeds": [],
+      "per_seed": {
+        "budget_violation_transitions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_s": {
+          "median": 0.34813593699999995,
+          "min": 0.333808315,
+          "max": 0.4032474720000001
+        },
+        "crash_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "duplicate_admissions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "fallback_decisions": {
+          "median": 0,
+          "min": 0,
+          "max": 1
+        },
+        "makespan_s": {
+          "median": 177.06302165985107,
+          "min": 174.33427500724792,
+          "max": 182.8207561969757
+        },
+        "p0_slowdown_p50": {
+          "median": 2.373051206966241,
+          "min": 2.3285962024140865,
+          "max": 2.4201848461376394
+        },
+        "p0_wait_p50_s": {
+          "median": 30.18317949771881,
+          "min": 28.68313479423523,
+          "max": 31.289002180099487
+        },
+        "p0_wait_p95_s": {
+          "median": 84.5428957939148,
+          "min": 82.1552186012268,
+          "max": 90.64851713180542
+        },
+        "p100_slowdown_p50": {
+          "median": 4.556735634803772,
+          "min": 4.439878622690837,
+          "max": 4.900773644447327
+        },
+        "p100_wait_p50_s": {
+          "median": 1.7325187921524048,
+          "min": 1.5308003425598145,
+          "max": 2.3377044200897217
+        },
+        "p100_wait_p95_s": {
+          "median": 8.34156608581543,
+          "min": 7.979731798171997,
+          "max": 9.167686223983765
+        },
+        "partial_steps": {
+          "median": 3.0,
+          "min": 0.0,
+          "max": 5.0
+        },
+        "placement_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "preemptions": {
+          "median": 6.0,
+          "min": 6.0,
+          "max": 6.0
+        },
+        "productive_cpu_utilization": {
+          "median": 0.5478251354535625,
+          "min": 0.5307852837375491,
+          "max": 0.5567528677340683
+        },
+        "recomputed_steps": {
+          "median": 34.0,
+          "min": 0.0,
+          "max": 40.0
+        },
+        "recoveries": {
+          "median": 6.0,
+          "min": 6.0,
+          "max": 6.0
+        },
+        "recovery_s": {
+          "median": 0.017026024,
+          "min": 0.014537681,
+          "max": 0.017583683
+        },
+        "stop_authorizations": {
+          "median": 4,
+          "min": 4,
+          "max": 4
+        },
+        "successful_jobs": {
+          "median": 12,
+          "min": 12,
+          "max": 12
+        },
+        "urgent_p50_s": {
+          "median": 1.635784387588501,
+          "min": 1.4082043170928955,
+          "max": 2.1422970294952393
+        },
+        "urgent_p95_s": {
+          "median": 8.34156608581543,
+          "min": 7.979731798171997,
+          "max": 9.167686223983765
+        },
+        "useful_cpu_core_s": {
+          "median": 193.99914764924998,
+          "min": 193.68219862049997,
+          "max": 194.12221510925
+        },
+        "waste_cpu_core_s": {
+          "median": 4.593503269,
+          "min": 0.0,
+          "max": 5.5514374570000005
+        },
+        "worker_running_s": {
+          "median": 316.0,
+          "min": 310.0,
+          "max": 322.0
+        }
+      }
+    },
+    "CheckpointAware": {
+      "passed": 5,
+      "failed_seeds": [],
+      "per_seed": {
+        "budget_violation_transitions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_s": {
+          "median": 0.37130262999999997,
+          "min": 0.34648956999999997,
+          "max": 0.38278533900000006
+        },
+        "crash_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "duplicate_admissions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "fallback_decisions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "makespan_s": {
+          "median": 175.74579977989197,
+          "min": 170.39442086219788,
+          "max": 181.81726741790771
+        },
+        "p0_slowdown_p50": {
+          "median": 2.4003011150252442,
+          "min": 2.324026072422504,
+          "max": 2.443683321277301
+        },
+        "p0_wait_p50_s": {
+          "median": 29.233157515525818,
+          "min": 28.572802186012268,
+          "max": 30.49446165561676
+        },
+        "p0_wait_p95_s": {
+          "median": 83.54049062728882,
+          "min": 78.25898790359497,
+          "max": 89.64920210838318
+        },
+        "p100_slowdown_p50": {
+          "median": 4.718159437179565,
+          "min": 4.302210966746012,
+          "max": 4.859013517697653
+        },
+        "p100_wait_p50_s": {
+          "median": 1.5057893991470337,
+          "min": 1.4662933349609375,
+          "max": 1.872338056564331
+        },
+        "p100_wait_p95_s": {
+          "median": 8.128783702850342,
+          "min": 6.945289850234985,
+          "max": 8.49596643447876
+        },
+        "partial_steps": {
+          "median": 2.0,
+          "min": 0.0,
+          "max": 2.0
+        },
+        "placement_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "preemptions": {
+          "median": 6.0,
+          "min": 6.0,
+          "max": 6.0
+        },
+        "productive_cpu_utilization": {
+          "median": 0.5527444491833573,
+          "min": 0.5333475556180807,
+          "max": 0.5678379798295994
+        },
+        "recomputed_steps": {
+          "median": 7.0,
+          "min": 0.0,
+          "max": 29.0
+        },
+        "recoveries": {
+          "median": 6.0,
+          "min": 6.0,
+          "max": 6.0
+        },
+        "recovery_s": {
+          "median": 0.018155426,
+          "min": 0.015597159000000001,
+          "max": 0.019725152000000003
+        },
+        "stop_authorizations": {
+          "median": 4,
+          "min": 4,
+          "max": 4
+        },
+        "successful_jobs": {
+          "median": 12,
+          "min": 12,
+          "max": 12
+        },
+        "urgent_p50_s": {
+          "median": 1.4431931972503662,
+          "min": 1.370776653289795,
+          "max": 1.7790582180023193
+        },
+        "urgent_p95_s": {
+          "median": 8.128783702850342,
+          "min": 6.945289850234985,
+          "max": 8.49596643447876
+        },
+        "useful_cpu_core_s": {
+          "median": 193.90758763425004,
+          "min": 193.51284743324996,
+          "max": 194.28503059124998
+        },
+        "waste_cpu_core_s": {
+          "median": 1.013413151,
+          "min": 0.0,
+          "max": 4.40773394825
+        },
+        "worker_running_s": {
+          "median": 310.0,
+          "min": 303.0,
+          "max": 317.0
+        }
+      }
+    }
+  },
+  "comparisons": {
+    "FIFO vs PriorityOnly": {
+      "baseline_mean_waste_cpu_core_s": 3.66800529185,
+      "candidate_mean_waste_cpu_core_s": 0.0,
+      "waste_reduction_fraction": 1.0,
+      "baseline_urgent_p95_s": 8.35850977897644,
+      "candidate_urgent_p95_s": 42.9304313659668,
+      "urgent_samples_per_policy": 30,
+      "waste": "not_evaluable",
+      "urgent_p95": "not_evaluable",
+      "reason": "release targets apply only to CheckpointAware"
+    },
+    "CheckpointAware vs PriorityOnly": {
+      "baseline_mean_waste_cpu_core_s": 3.66800529185,
+      "candidate_mean_waste_cpu_core_s": 1.6265207182499999,
+      "waste_reduction_fraction": 0.5565653294274159,
+      "baseline_urgent_p95_s": 8.35850977897644,
+      "candidate_urgent_p95_s": 8.41766619682312,
+      "urgent_samples_per_policy": 30,
+      "waste": true,
+      "urgent_p95": true
+    }
+  }
+}

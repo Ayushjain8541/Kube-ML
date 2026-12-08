@@ -1,0 +1,362 @@
+{
+  "gpu": "unvalidated",
+  "policies": {
+    "FIFO": {
+      "passed": 5,
+      "failed_seeds": [],
+      "per_seed": {
+        "budget_violation_transitions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_s": {
+          "median": 0.031620344,
+          "min": 0.020145681,
+          "max": 0.034721314
+        },
+        "crash_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "duplicate_admissions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "fallback_decisions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "makespan_s": {
+          "median": 18.611310482025146,
+          "min": 17.394216060638428,
+          "max": 21.541294813156128
+        },
+        "p0_slowdown_p50": {
+          "median": 2.0679221153259277,
+          "min": 1.9326903820037842,
+          "max": 2.154128980636597
+        },
+        "p0_wait_p50_s": {
+          "median": 0.010924100875854492,
+          "min": 0.009474754333496094,
+          "max": 0.08044743537902832
+        },
+        "p0_wait_p95_s": {
+          "median": 0.010924100875854492,
+          "min": 0.009474754333496094,
+          "max": 0.08044743537902832
+        },
+        "partial_steps": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "placement_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "preemptions": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "productive_cpu_utilization": {
+          "median": 0.15202909586795088,
+          "min": 0.13184581748147375,
+          "max": 0.16267364754385746
+        },
+        "recomputed_steps": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "recoveries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "recovery_s": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "stop_authorizations": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "successful_jobs": {
+          "median": 1,
+          "min": 1,
+          "max": 1
+        },
+        "useful_cpu_core_s": {
+          "median": 5.658921411000001,
+          "min": 5.655889623,
+          "max": 5.6802592485000005
+        },
+        "waste_cpu_core_s": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "worker_running_s": {
+          "median": 9.0,
+          "min": 9.0,
+          "max": 10.0
+        }
+      }
+    },
+    "PriorityOnly": {
+      "passed": 5,
+      "failed_seeds": [],
+      "per_seed": {
+        "budget_violation_transitions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_s": {
+          "median": 0.018687449,
+          "min": 0.01290761,
+          "max": 0.04652744
+        },
+        "crash_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "duplicate_admissions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "fallback_decisions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "makespan_s": {
+          "median": 18.553199291229248,
+          "min": 17.340820789337158,
+          "max": 18.65875005722046
+        },
+        "p0_slowdown_p50": {
+          "median": 2.0614646275838218,
+          "min": 1.9267575210995145,
+          "max": 2.0731940269470215
+        },
+        "p0_wait_p50_s": {
+          "median": 0.0079498291015625,
+          "min": 0.0070841312408447266,
+          "max": 0.010970592498779297
+        },
+        "p0_wait_p95_s": {
+          "median": 0.0079498291015625,
+          "min": 0.0070841312408447266,
+          "max": 0.010970592498779297
+        },
+        "partial_steps": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "placement_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "preemptions": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "productive_cpu_utilization": {
+          "median": 0.152583356942286,
+          "min": 0.15156383092128078,
+          "max": 0.1631373447798104
+        },
+        "recomputed_steps": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "recoveries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "recovery_s": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "stop_authorizations": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "successful_jobs": {
+          "median": 1,
+          "min": 1,
+          "max": 1
+        },
+        "useful_cpu_core_s": {
+          "median": 5.65714754625,
+          "min": 5.65598327775,
+          "max": 5.66181885975
+        },
+        "waste_cpu_core_s": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "worker_running_s": {
+          "median": 9.0,
+          "min": 9.0,
+          "max": 9.0
+        }
+      }
+    },
+    "CheckpointAware": {
+      "passed": 5,
+      "failed_seeds": [],
+      "per_seed": {
+        "budget_violation_transitions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "checkpoint_s": {
+          "median": 0.02219273,
+          "min": 0.013881541,
+          "max": 0.053146973
+        },
+        "crash_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "duplicate_admissions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "fallback_decisions": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "makespan_s": {
+          "median": 17.74446415901184,
+          "min": 17.20776915550232,
+          "max": 18.510514736175537
+        },
+        "p0_slowdown_p50": {
+          "median": 1.971606069140964,
+          "min": 1.9119738472832575,
+          "max": 2.0567229059007435
+        },
+        "p0_wait_p50_s": {
+          "median": 0.007722616195678711,
+          "min": 0.007513999938964844,
+          "max": 0.0706021785736084
+        },
+        "p0_wait_p95_s": {
+          "median": 0.007722616195678711,
+          "min": 0.007513999938964844,
+          "max": 0.0706021785736084
+        },
+        "partial_steps": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "placement_retries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "preemptions": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "productive_cpu_utilization": {
+          "median": 0.15931939598408434,
+          "min": 0.1528020484944276,
+          "max": 0.16444039709936464
+        },
+        "recomputed_steps": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "recoveries": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "recovery_s": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "stop_authorizations": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "successful_jobs": {
+          "median": 1,
+          "min": 1,
+          "max": 1
+        },
+        "useful_cpu_core_s": {
+          "median": 5.656355210250001,
+          "min": 5.65407462375,
+          "max": 5.6593202145
+        },
+        "waste_cpu_core_s": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "worker_running_s": {
+          "median": 9.0,
+          "min": 9.0,
+          "max": 9.0
+        }
+      }
+    }
+  },
+  "comparisons": {
+    "FIFO vs PriorityOnly": {
+      "baseline_mean_waste_cpu_core_s": 0.0,
+      "candidate_mean_waste_cpu_core_s": 0.0,
+      "waste_reduction_fraction": null,
+      "baseline_urgent_p95_s": null,
+      "candidate_urgent_p95_s": null,
+      "urgent_samples_per_policy": 0,
+      "waste": "not_evaluable",
+      "urgent_p95": "not_evaluable",
+      "reason": "release targets apply only to CheckpointAware"
+    },
+    "CheckpointAware vs PriorityOnly": {
+      "baseline_mean_waste_cpu_core_s": 0.0,
+      "candidate_mean_waste_cpu_core_s": 0.0,
+      "waste_reduction_fraction": null,
+      "baseline_urgent_p95_s": null,
+      "candidate_urgent_p95_s": null,
+      "urgent_samples_per_policy": 0,
+      "waste": "not_evaluable",
+      "urgent_p95": "not_evaluable",
+      "reason": "trace is not the preregistered contention trace"
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "pool": {"cpuMilli": 2000, "memoryBytes": 2147483648, "gpus": 0},
+  "queue": {"minRunSeconds": 3, "cooldownSeconds": 5, "cpuWeight": 1, "gpuWeight": 1, "telemetryMaxAgeSeconds": 15, "recoveryAllowanceSeconds": 5, "backfill": false, "agingIntervalSeconds": 0, "agingMaxBoost": 0, "placementTimeoutSeconds": 45, "startupTimeoutSeconds": 45},
+  "termination": {"immediateGraceSeconds": 0, "cooperativeGraceSeconds": 5, "graceExpiry": "UseLastCommitted", "nativePodGraceSeconds": 10, "deadlineSecondsAfterLastArrival": 240},
+  "checkpoint": {"storageClassName": "standard", "size": "128Mi", "retainVersions": 4, "allowOlderFallback": false, "pvcOnDelete": "Delete"},
+  "maxCrashRetries": 1,
+  "maxPlacementRetries": 1,
+  "seeds": [11, 19, 29, 37, 43],
+  "jobs": [
+    {"name": "low-a", "at": 0, "fixture": "pytorch", "model": "tiny-mlp", "priority": 0, "resources": {"cpuMilli": 750, "memoryBytes": 536870912, "gpus": 0}, "steps": 180, "stepDelayMs": 250, "checkpointEvery": 8, "stale": true},
+    {"name": "low-b", "at": 1, "fixture": "pytorch", "model": "tiny-mlp", "priority": 0, "resources": {"cpuMilli": 750, "memoryBytes": 805306368, "gpus": 0}, "steps": 180, "stepDelayMs": 250, "checkpointEvery": 18, "stale": false},
+    {"name": "low-c", "at": 2, "fixture": "pytorch", "model": "tiny-mlp", "priority": 0, "resources": {"cpuMilli": 500, "memoryBytes": 536870912, "gpus": 0}, "steps": 180, "stepDelayMs": 250, "checkpointEvery": 30, "stale": false},
+    {"name": "urgent-a", "at": 25, "fixture": "pytorch", "model": "tiny-mlp", "priority": 100, "resources": {"cpuMilli": 1000, "memoryBytes": 536870912, "gpus": 0}, "steps": 8, "stepDelayMs": 250, "checkpointEvery": 8, "stale": false},
+    {"name": "urgent-b", "at": 27, "fixture": "pytorch", "model": "tiny-mlp", "priority": 100, "resources": {"cpuMilli": 1000, "memoryBytes": 536870912, "gpus": 0}, "steps": 8, "stepDelayMs": 250, "checkpointEvery": 8, "stale": false},
+    {"name": "urgent-c", "at": 31, "fixture": "pytorch", "model": "tiny-mlp", "priority": 100, "resources": {"cpuMilli": 1000, "memoryBytes": 536870912, "gpus": 0}, "steps": 8, "stepDelayMs": 250, "checkpointEvery": 8, "stale": false},
+    {"name": "low-d", "at": 35, "fixture": "pytorch", "model": "tiny-mlp", "priority": 0, "resources": {"cpuMilli": 750, "memoryBytes": 536870912, "gpus": 0}, "steps": 180, "stepDelayMs": 250, "checkpointEvery": 8, "stale": true},
+    {"name": "low-e", "at": 36, "fixture": "pytorch", "model": "tiny-mlp", "priority": 0, "resources": {"cpuMilli": 750, "memoryBytes": 805306368, "gpus": 0}, "steps": 180, "stepDelayMs": 250, "checkpointEvery": 18, "stale": false},
+    {"name": "low-f", "at": 37, "fixture": "pytorch", "model": "tiny-mlp", "priority": 0, "resources": {"cpuMilli": 500, "memoryBytes": 536870912, "gpus": 0}, "steps": 180, "stepDelayMs": 250, "checkpointEvery": 30, "stale": false},
+    {"name": "urgent-d", "at": 65, "fixture": "pytorch", "model": "tiny-mlp", "priority": 100, "resources": {"cpuMilli": 1000, "memoryBytes": 536870912, "gpus": 0}, "steps": 8, "stepDelayMs": 250, "checkpointEvery": 8, "stale": false},
+    {"name": "urgent-e", "at": 67, "fixture": "pytorch", "model": "tiny-mlp", "priority": 100, "resources": {"cpuMilli": 1000, "memoryBytes": 536870912, "gpus": 0}, "steps": 8, "stepDelayMs": 250, "checkpointEvery": 8, "stale": false},
+    {"name": "urgent-f", "at": 71, "fixture": "pytorch", "model": "tiny-mlp", "priority": 100, "resources": {"cpuMilli": 1000, "memoryBytes": 536870912, "gpus": 0}, "steps": 8, "stepDelayMs": 250, "checkpointEvery": 8, "stale": false}
+  ]
+}

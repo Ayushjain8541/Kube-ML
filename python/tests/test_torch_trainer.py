@@ -70,6 +70,30 @@ def test_torch_request_acknowledged_once(attempt, interval, expected_steps):
     assert [r["checkpoint"]["sequence"] for r in reports] == list(range(1, len(expected_steps) + 1))
 
 
+def test_benchmark_mute_preserves_durable_checkpoint_and_restart_provenance(attempt):
+    first, loss, _ = make_trainer()
+    writer, reports = attempt("measured")
+    events = []
+
+    def observe(event, step, data):
+        events.append((event, step, data))
+
+    first.train(loss, max_steps=2, worker=writer, checkpoint_every=1,
+                observe=observe, mute_telemetry_active_ns=(0, 10**18))
+    assert not reports
+    assert [step for event, step, _ in events if event == "step"] == [1, 2]
+    assert all(data["durationNs"] > 0 for event, _, data in events if event == "step")
+    commit = next(data for event, step, data in events if (event, step) == ("checkpoint", 2))
+
+    resumed, loss, _ = make_trainer()
+    reader, _ = attempt("measured", 2)
+    events.clear()
+    resumed.train(loss, max_steps=3, worker=reader, checkpoint_every=1, observe=observe)
+    assert events[0][:2] == ("resume", 2)
+    assert events[0][2]["bundle"] == commit["bundle"]
+    assert [step for event, step, _ in events if event == "step"] == [3]
+
+
 @pytest.mark.parametrize("phase", ["restore", "first-step", "before-update"])
 def test_torch_revoked_permit_prevents_first_resumed_update(attempt, monkeypatch, phase):
     first, loss, _ = make_trainer()

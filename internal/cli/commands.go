@@ -26,6 +26,9 @@ import (
 	api "kubeml.dev/scheduler/api/v1alpha1"
 )
 
+// Stamped by hack/release-check.sh for distribution.
+var version = "devel"
+
 // ClientFactory returns the API client and its effective namespace. Empty
 // inputs mean the caller's normal kubeconfig search and current context.
 type ClientFactory func(kubeconfig, namespace string) (client.Client, string, error)
@@ -65,7 +68,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	file := fs.StringP("filename", "f", "", "TrainingJob manifest or - for standard input")
 	format := fs.StringP("output", "o", "", "output format: json (status and decisions)")
 	usage := func(w io.Writer) {
-		fmt.Fprintln(w, "Usage: kubeml [--kubeconfig FILE] [-n NAMESPACE] submit -f FILE|- | (status|decisions) JOB [-o json] | (suspend|resume|cancel) JOB")
+		fmt.Fprintln(w, "Usage: kubeml version | [--kubeconfig FILE] [-n NAMESPACE] submit -f FILE|- | (status|decisions) JOB [-o json] | (suspend|resume|cancel) JOB")
 	}
 	bad := func(err error) int { fmt.Fprintln(errOut, "kubeml:", err); usage(errOut); return 2 }
 	if err := fs.Parse(args); err != nil {
@@ -77,6 +80,15 @@ func Run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 	command := fs.Arg(0)
 	switch command {
+	case "version":
+		if fs.NArg() != 1 || fs.NFlag() != 0 {
+			return bad(errors.New("version takes no arguments"))
+		}
+		if _, err := fmt.Fprintln(out, version); err != nil {
+			fmt.Fprintln(errOut, "kubeml:", err)
+			return 1
+		}
+		return 0
 	case "submit":
 		if fs.NArg() != 1 || *file == "" || fs.Changed("output") {
 			return bad(errors.New("submit requires -f FILE or -f -"))

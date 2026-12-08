@@ -49,11 +49,15 @@ def _implementation(obj) -> str:
     cls = type(obj)
     return f"{cls.__module__}.{cls.__qualname__}"
 
+_Observer = Callable[[str, int, dict], None]
+
+
 
 class _Attempt:
     """Consume control and publish checkpoint/report state on the trainer thread."""
 
-    def __init__(self, worker: Worker, checkpoint_every: int):
+    def __init__(self, worker: Worker, checkpoint_every: int, *, observe: _Observer | None = None,
+                 mute_telemetry_active_ns: tuple[int, int] | None = None):
         if checkpoint_every < 1:
             raise ValueError("checkpoint_every must be positive")
         self.worker = worker
@@ -65,6 +69,8 @@ class _Attempt:
         self._next_report_ns = 0
         self._sequence = 0
         self._last_step = None
+        self.observe = observe
+        self._mute = mute_telemetry_active_ns
 
     @contextmanager
     def watch_control(self):
@@ -102,7 +108,16 @@ class _Attempt:
         if self._last_step == step and not self.worker._checkpoint_pending:
             return
         version = Version(self.worker.attempt, self._sequence + 1)
-        self.worker.checkpoint(version, step, self._active_ns // 1_000_000, write_payload)
+        if self.observe is None:
+            self.worker.checkpoint(version, step, self._active_ns // 1_000_000, write_payload)
+        else:
+            start = time.monotonic_ns()
+            manifest = self.worker.checkpoint(version, step, self._active_ns // 1_000_000, write_payload)
+            self.observe("checkpoint", step, {
+                "durationNs": time.monotonic_ns() - start,
+                "bundle": [version.attempt, version.sequence,
+                           next(f.sha256 for f in manifest.files if f.path == "training.pt")],
+            })
         self._sequence = version.sequence
         self._last_step = step
         self.report(step, force=True)
@@ -110,6 +125,11 @@ class _Attempt:
 
     def report(self, step: int, *, force: bool = False) -> None:
         if force or time.monotonic_ns() >= self._next_report_ns:
+            if self._mute is not None and self._mute[0] <= self._active_ns < self._mute[1]:
+                if self.observe is not None:
+                    self.observe("muted", step, {"activeNs": self._active_ns})
+                self._next_report_ns = time.monotonic_ns() + 1_000_000_000
+                return
             self.worker.report(Progress(True, step, self._active_ns // 1_000_000, self.restore_ms))
             self._next_report_ns = time.monotonic_ns() + 1_000_000_000
 
@@ -197,8 +217,11 @@ class TorchCheckpointAdapter:
         return step
 
     def train(self, loss: Callable[[int], torch.Tensor], *, max_steps: int, worker: Worker,
-              checkpoint_every: int) -> int:
-        attempt = _Attempt(worker, checkpoint_every)
+              checkpoint_every: int, observe: _Observer | None = None,
+              mute_telemetry_active_ns: tuple[int, int] | None = None) -> int:
+        """Train; opt-in observation and active-time muting are for benchmark fixtures."""
+        attempt = _Attempt(worker, checkpoint_every, observe=observe,
+                           mute_telemetry_active_ns=mute_telemetry_active_ns)
         with attempt.watch_control() as control:
             return self._train(loss, max_steps, attempt, control)
 
@@ -210,14 +233,30 @@ class TorchCheckpointAdapter:
             self.restore(path)
             if self.global_step > max_steps:
                 raise InvalidCheckpoint("PyTorch checkpoint exceeds the requested step budget")
-            attempt.restore_ms = (time.monotonic_ns() - start) // 1_000_000
+            restore_ns = time.monotonic_ns() - start
+            attempt.restore_ms = restore_ns // 1_000_000
+            if attempt.observe is not None:
+                manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+                version = manifest["version"]
+                attempt.observe("resume", self.global_step, {
+                    "durationNs": restore_ns,
+                    "bundle": [version["attempt"], version["sequence"],
+                               next(f["sha256"] for f in manifest["files"] if f["path"] == "training.pt")],
+                })
             attempt.check_control()
+        elif attempt.observe is not None:
+            attempt.observe("start", 0, {})
         if self.global_step == max_steps:
             attempt.report(self.global_step)
         while self.global_step < max_steps and not worker.termination_requested:
+            if attempt.observe is not None:
+                attempt.observe("begin", self.global_step + 1, {})
+                step_start = time.monotonic_ns()
             attempt.start_work()
             self._step(loss, attempt.before_update)
             attempt.end_work()
+            if attempt.observe is not None:
+                attempt.observe("step", self.global_step, {"durationNs": time.monotonic_ns() - step_start})
             if attempt.should_save(self.global_step, final=self.global_step == max_steps):
                 attempt.save(self.global_step, self.save)
             else:
@@ -225,4 +264,6 @@ class TorchCheckpointAdapter:
         # A signal can arrive during telemetry, after the last boundary check.
         if worker.termination_requested and self.global_step > 0 and attempt.should_save(self.global_step):
             attempt.save(self.global_step, self.save)
+        if attempt.observe is not None:
+            attempt.observe("end", self.global_step, {"signal": worker.termination_requested})
         return self.global_step
