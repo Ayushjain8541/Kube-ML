@@ -33,6 +33,8 @@ The runner rejects a trial if a submission starts more than **1 second** after i
 
 Keep the host awake for the entire campaign. The release verifier rejects a trial if the recorded wall-clock and monotonic elapsed time differ by more than **1 second** at a submission. Preserve the raw records from a host interruption, and repeat the affected cohort in full without changing the trace or replacing individual failed seeds.
 
+The first contention campaign was invalidated by workstation sleep. Its [raw archive](attempts/sleep-interrupted-contention.tar.gz) and [checksum](attempts/SHA256SUMS) retain all 25 planned trials, including six measured runs, two interrupted runs, and 17 that did not run. Those records are not part of any release score. The 15 uncontended trials passed separately and do not need to be repeated.
+
 ## What the numbers mean
 
 - **Work:** the benchmark-only trainer flags append begin/completed-step, checkpoint, mute, restore and end events to a job PVC. Each event is flushed and fsynced; the observer reads it back after native retirement using an uncredentialed Pod with a read-only volume. The completed interval is a monotonic measurement around a real optimizer update, including the fixture's 250ms step delay and first-step permit refresh, but not event fsync, checkpoint write or report I/O. Those unallocated code/IO/scheduling costs still affect wall-clock results. A killed or revoked update may have a begin but no durable completion; count it separately as an unmeasured partial step, not an invented interval. A crash between publication and writing its event can leave a valid unobserved bundle; evidence fails if eventual restore cannot be matched instead of guessing a checkpoint version.
