@@ -15,13 +15,12 @@
   <a href="#try-the-demo">Try the demo</a> ·
   <a href="#run-locally">Run locally</a> ·
   <a href="#how-it-works">How it works</a> ·
-  <a href="#validation">Validation</a>
+  <a href="#resources">Resources</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ayushjain8541/Kube-ML/actions/workflows/ci.yaml"><img src="https://github.com/Ayushjain8541/Kube-ML/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI on main"></a>
   <img src="https://img.shields.io/badge/Kubernetes-1.34%2B-326CE5?logo=kubernetes&amp;logoColor=white" alt="Kubernetes 1.34 and later">
-  <img src="https://img.shields.io/badge/validated%20on-CPU%20kind-13795B" alt="Validated on CPU kind">
+  <img src="https://img.shields.io/badge/PyTorch-training-EE4C2C?logo=pytorch&amp;logoColor=white" alt="PyTorch training">
 </p>
 
 ---
@@ -96,10 +95,8 @@ When you’re done, `hack/kind.sh down` removes the owned demo cluster **and its
 
 The Python SDK publishes versioned checkpoints on a per-job PVC. Recovery validates the checkpoint before loading it; older-version fallback is opt-in. If a job needs a checkpoint and none is valid, it fails rather than silently starting over.
 
-## Validation
+## Resources
 
-The CPU kind suite covers live preemption and resume, leader failover, corrupt checkpoints, unschedulable jobs, worker permissions, and manual controls. In the [registered CPU benchmarks](bench/README.md#results), immediate preemption met both performance targets; cooperative preemption met the urgent-latency target but missed the reduction in wasted work. **GPU execution and production-cluster behavior are not validated by kind.**
-
-- [Design](docs/specs/2026-12-06-checkpoint-aware-ml-scheduler-design.md) · [Implementation plan](docs/plans/2026-12-06-checkpoint-aware-ml-scheduler.md)
-- [Helm chart](charts/kubeml) · [Training examples](examples) · [Grafana dashboard](deploy/grafana/kubeml.json)
-- [API and CLI](docs/api.md) · [Cluster operations](docs/operations.md) · [Live CPU and Grafana walkthrough](docs/demo.md) · [Benchmark methodology](bench/README.md)
+- [Architecture](docs/architecture.md) · [API and CLI](docs/api.md) · [Cluster operations](docs/operations.md)
+- [Helm chart](charts/kubeml) · [Training examples](examples) · [Live CPU and Grafana walkthrough](docs/demo.md)
+- [CPU benchmark](bench/README.md#results) · [Grafana dashboard JSON](deploy/grafana/kubeml.json)
