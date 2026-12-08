@@ -1,0 +1,141 @@
+{
+  "started_utc": "2026-12-08T04:25:37.097800+00:00",
+  "guest": {
+    "system": "Linux",
+    "machine": "aarch64",
+    "release": "7.0.0-28-generic",
+    "python": "3.14.4",
+    "cpus": 6
+  },
+  "seeds": [
+    11,
+    19,
+    29,
+    37,
+    43
+  ],
+  "policies": [
+    "PriorityOnly",
+    "CheckpointAware"
+  ],
+  "mode": "cooperative",
+  "trace_sha256": "2a375a8ba3e6524f33313652f1d4ef655cafb719d999524cd0cb06fa1e336cfc",
+  "termination_sha256": "b9a16f7334a40f2d29e44ad202709be903f0c0a0aa63d562e3c56aa5ec72e24f",
+  "arrival_jitter_bound_ns": 1000000000,
+  "source_sha256": "ed36723f7f2743943ac3753bdd0d7d1d9c43a1e26f07fced373fed61da5279c3",
+  "chart_sha256": "c0601fcad792d17aed3e47d281e3b83e0b2af454c89279c3527e58588d5ba1f8",
+  "helm": "v3.19.0+g3d8990f",
+  "images": {
+    "controller": "sha256:e2f6d94e67ff5b99eb019456486f922bc5c3082ba30c8192ab9644332f39499f",
+    "pytorch": "sha256:5e74eebbff60621a92438fc97cda0bebd2d1817551742ab0e25ed84d26db0523",
+    "lora": "sha256:9147af1b3eaa061d92f43da7025c55efdf7fe56febfff15b4e54abf2f6abeed7"
+  },
+  "loaded_images": {
+    "kubeml-readiness-confirm-control-plane": {
+      "controller": "sha256:e2f6d94e67ff5b99eb019456486f922bc5c3082ba30c8192ab9644332f39499f",
+      "pytorch": "sha256:5e74eebbff60621a92438fc97cda0bebd2d1817551742ab0e25ed84d26db0523",
+      "lora": "sha256:9147af1b3eaa061d92f43da7025c55efdf7fe56febfff15b4e54abf2f6abeed7"
+    },
+    "kubeml-readiness-confirm-worker": {
+      "controller": "sha256:e2f6d94e67ff5b99eb019456486f922bc5c3082ba30c8192ab9644332f39499f",
+      "pytorch": "sha256:5e74eebbff60621a92438fc97cda0bebd2d1817551742ab0e25ed84d26db0523",
+      "lora": "sha256:9147af1b3eaa061d92f43da7025c55efdf7fe56febfff15b4e54abf2f6abeed7"
+    },
+    "kubeml-readiness-confirm-worker2": {
+      "controller": "sha256:e2f6d94e67ff5b99eb019456486f922bc5c3082ba30c8192ab9644332f39499f",
+      "pytorch": "sha256:5e74eebbff60621a92438fc97cda0bebd2d1817551742ab0e25ed84d26db0523",
+      "lora": "sha256:9147af1b3eaa061d92f43da7025c55efdf7fe56febfff15b4e54abf2f6abeed7"
+    }
+  },
+  "host_image_descriptors": {
+    "controller": {
+      "platform": "linux/arm64",
+      "target_digest": "sha256:d02d290b4e9295bde3c1a3b5d4d772283ce1349a5401d693662ece21e12712d6",
+      "platform_manifest_digest": "sha256:3137cf1c663ff01286deb04adcf951d771d2a1e349141c7ec2d18581df447437",
+      "config_id": "sha256:e2f6d94e67ff5b99eb019456486f922bc5c3082ba30c8192ab9644332f39499f"
+    },
+    "pytorch": {
+      "platform": "linux/arm64",
+      "target_digest": "sha256:5a18997c7392a1bc125e7b02079108d3e955bc500666c07d78441d6e97ea5c21",
+      "platform_manifest_digest": "sha256:21e0c40c4d65c8d159c6c72953a6f003877b3545a79519ea4fa04966a0c7390c",
+      "config_id": "sha256:5e74eebbff60621a92438fc97cda0bebd2d1817551742ab0e25ed84d26db0523"
+    },
+    "lora": {
+      "platform": "linux/arm64",
+      "target_digest": "sha256:65b18fb7e7dc0ee9cdb12cefb7cc8c15ec64cb8c04f775bd67abebcc799feb6e",
+      "platform_manifest_digest": "sha256:ff7c973087c263ed00545a5cdab854412588670e71f3a6fd35d44d9157a92192",
+      "config_id": "sha256:9147af1b3eaa061d92f43da7025c55efdf7fe56febfff15b4e54abf2f6abeed7"
+    }
+  },
+  "nodes": [
+    {
+      "name": "kubeml-readiness-confirm-control-plane",
+      "info": {
+        "architecture": "arm64",
+        "containerRuntimeVersion": "containerd://2.1.3",
+        "kernelVersion": "7.0.0-28-generic",
+        "kubeletVersion": "v1.34.0",
+        "osImage": "Debian GNU/Linux 12 (bookworm)"
+      },
+      "allocatable": {
+        "cpu": "6",
+        "ephemeral-storage": "63911928Ki",
+        "hugepages-1Gi": "0",
+        "hugepages-2Mi": "0",
+        "hugepages-32Mi": "0",
+        "hugepages-64Ki": "0",
+        "memory": "10150844Ki",
+        "pods": "110"
+      }
+    },
+    {
+      "name": "kubeml-readiness-confirm-worker",
+      "info": {
+        "architecture": "arm64",
+        "containerRuntimeVersion": "containerd://2.1.3",
+        "kernelVersion": "7.0.0-28-generic",
+        "kubeletVersion": "v1.34.0",
+        "osImage": "Debian GNU/Linux 12 (bookworm)"
+      },
+      "allocatable": {
+        "cpu": "6",
+        "ephemeral-storage": "63911928Ki",
+        "hugepages-1Gi": "0",
+        "hugepages-2Mi": "0",
+        "hugepages-32Mi": "0",
+        "hugepages-64Ki": "0",
+        "memory": "10150844Ki",
+        "pods": "110"
+      }
+    },
+    {
+      "name": "kubeml-readiness-confirm-worker2",
+      "info": {
+        "architecture": "arm64",
+        "containerRuntimeVersion": "containerd://2.1.3",
+        "kernelVersion": "7.0.0-28-generic",
+        "kubeletVersion": "v1.34.0",
+        "osImage": "Debian GNU/Linux 12 (bookworm)"
+      },
+      "allocatable": {
+        "cpu": "6",
+        "ephemeral-storage": "63911928Ki",
+        "hugepages-1Gi": "0",
+        "hugepages-2Mi": "0",
+        "hugepages-32Mi": "0",
+        "hugepages-64Ki": "0",
+        "memory": "10150844Ki",
+        "pods": "110"
+      }
+    }
+  ],
+  "controller_image": {
+    "role": "controller",
+    "pod_uid": "60ad2a8c-1436-438d-adcb-7ced4763c20e",
+    "node": "kubeml-readiness-confirm-worker",
+    "image_id": "sha256:e2f6d94e67ff5b99eb019456486f922bc5c3082ba30c8192ab9644332f39499f",
+    "config_id": "sha256:e2f6d94e67ff5b99eb019456486f922bc5c3082ba30c8192ab9644332f39499f",
+    "expected_config_id": "sha256:e2f6d94e67ff5b99eb019456486f922bc5c3082ba30c8192ab9644332f39499f",
+    "container_id": "containerd://486924bad90c42f29df0dad4f83e4cd1e5c40e49c6127e3147cf241b4e08667d"
+  }
+}

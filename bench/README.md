@@ -35,6 +35,19 @@ Keep the host awake for the entire campaign. The release verifier rejects a tria
 
 The first contention campaign was invalidated by workstation sleep. Its [raw archive](attempts/sleep-interrupted-contention.tar.gz) and [checksum](attempts/SHA256SUMS) retain all 25 planned trials, including six measured runs, two interrupted runs, and 17 that did not run. Those records are not part of any release score. The 15 uncontended trials passed separately and do not need to be repeated.
 
+## Results
+
+All 40 registered trials passed the CPU evidence checks on stock Kubernetes 1.34 kind in a Linux arm64 guest. The full reports contain all seeds, per-seed records, median/min/max summaries, and the actual image and Kubernetes identities.
+
+| Contention mode | Mean waste, PriorityOnly → CheckpointAware | Urgent p95, PriorityOnly → CheckpointAware | Targets |
+| --- | --- | --- | --- |
+| [Immediate](results/immediate/report.md) | 3.668 → 1.627 CPU-core-s (55.7% less) | 8.36 → 8.42 s (+0.71%) | Both met |
+| [Cooperative](results/cooperative/report.md) | 1.237 → 1.474 CPU-core-s (19.1% more) | 13.48 → 13.49 s (+0.07%) | Latency met; waste missed |
+
+Each p95 uses 30 urgent submissions per policy. In cooperative mode, the baseline already wasted less than in immediate mode, and the per-seed waste ranges overlap. On this trace, extra time to checkpoint did not make CheckpointAware better than PriorityOnly; these results don't establish which individual costs drove that difference.
+
+The [uncontended runs](results/uncontended/report.md) had no preemptions or measured wasted work. No trial observed duplicate admissions or a resource-budget violation. These are results for the frozen local CPU traces, not a GPU or production throughput claim. Verify the archived measurements and live demo evidence with `python -m bench.verify_results` and [the evidence manifest](results/SHA256SUMS).
+
 ## What the numbers mean
 
 - **Work:** the benchmark-only trainer flags append begin/completed-step, checkpoint, mute, restore and end events to a job PVC. Each event is flushed and fsynced; the observer reads it back after native retirement using an uncredentialed Pod with a read-only volume. The completed interval is a monotonic measurement around a real optimizer update, including the fixture's 250ms step delay and first-step permit refresh, but not event fsync, checkpoint write or report I/O. Those unallocated code/IO/scheduling costs still affect wall-clock results. A killed or revoked update may have a begin but no durable completion; count it separately as an unmeasured partial step, not an invented interval. A crash between publication and writing its event can leave a valid unobserved bundle; evidence fails if eventual restore cannot be matched instead of guessing a checkpoint version.

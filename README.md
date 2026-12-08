@@ -98,7 +98,7 @@ The Python SDK publishes versioned checkpoints on a per-job PVC. Recovery valida
 
 ## Validation
 
-The CPU kind suite covers live preemption and resume, leader failover, corrupt-checkpoint handling, unschedulable jobs, worker permissions, and manual controls. **GPU execution is not validated.** The [frozen benchmark inputs](bench/traces/SHA256SUMS) are available; no full benchmark result or performance target is claimed.
+The CPU kind suite covers live preemption and resume, leader failover, corrupt checkpoints, unschedulable jobs, worker permissions, and manual controls. In the [registered CPU benchmarks](bench/README.md#results), immediate preemption met both performance targets; cooperative preemption met the urgent-latency target but missed the reduction in wasted work. **GPU execution and production-cluster behavior are not validated by kind.**
 
 - [Design](docs/specs/2026-12-06-checkpoint-aware-ml-scheduler-design.md) · [Implementation plan](docs/plans/2026-12-06-checkpoint-aware-ml-scheduler.md)
 - [Helm chart](charts/kubeml) · [Training examples](examples) · [Grafana dashboard](deploy/grafana/kubeml.json)
