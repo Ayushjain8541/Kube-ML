@@ -142,6 +142,8 @@ def campaign(tmp_path, monkeypatch):
     ('seed', 'manifests'),
     ('submission', 'submission identity'),
     ('jitter', 'arrival jitter'),
+    ('clock-forward', 'wall clock diverged'),
+    ('clock-backward', 'wall clock diverged'),
     ('controller', 'controller'),
     ('changed-controller', 'controller'),
     ('runtime', 'runtime'),
@@ -171,6 +173,10 @@ def test_checksum_valid_relabeling_and_missing_identity_cannot_promote(campaign,
         case 'jitter':
             raw['submissions']['urgent'].update(sendOffsetNs=1_000_000_001, jitterNs=1_000_000_001,
                                                 ackOffsetNs=1_000_000_002)
+        case 'clock-forward':
+            raw['submissions']['urgent']['wallNs'] += 1_000_000_001
+        case 'clock-backward':
+            raw['submissions']['urgent']['wallNs'] -= 1_000_000_001
         case 'controller':
             del raw['controllerImage']
         case 'changed-controller':

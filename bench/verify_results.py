@@ -20,6 +20,7 @@ CAMPAIGNS = {
 ACCEPTANCE = ('acceptance/cpu-demo.md', 'acceptance/grafana-live-cpu.webp', 'acceptance/live-metrics.json')
 REPORTS = ('trace.json', 'environment.json', 'summary.json', 'summary.csv', 'report.md')
 BASE = Path('bench/results')
+MAX_WALL_DRIFT_NS = 1_000_000_000
 
 
 def raw_names(policies: tuple[str, ...]) -> list[str]:
@@ -153,6 +154,9 @@ def verify_trial_observations(run: Run, trace: dict, plans: list[dict], loaded: 
             if (not 0 <= late <= ARRIVAL_JITTER_BOUND_NS or entry['jitterNs'] != late
                     or entry['plannedOffsetS'] != row['at'] or entry['ackOffsetNs'] < entry['sendOffsetNs']):
                 raise ValueError(f'{name} does not match the registered arrival jitter bound or planned arrival')
+            wall_elapsed = entry['wallNs'] - raw['startWallNs']
+            if abs(wall_elapsed - entry['sendOffsetNs']) > MAX_WALL_DRIFT_NS:
+                raise ValueError(f'{name} wall clock diverged from the monotonic replay clock')
             uid = entry['uid']
             final = final_jobs[name]
             if (entry.get('error') or not uid or uid in job_uids or not entry['createdAt']
